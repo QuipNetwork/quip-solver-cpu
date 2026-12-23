@@ -83,6 +83,12 @@ async fn the_session_advertises_what_the_command_line_prints() {
     assert_eq!(session.accepted_families.len(), 1);
     assert_eq!(session.accepted_families[0].family_id, FAMILY);
     assert_eq!(session.accepted_families[0].revisions, vec![1]);
+    assert!(report.speaks_beta_ladder(), "expected protocol 3");
+    assert!(
+        report.ladder_conformant(),
+        "beta ladder failed:\n{}",
+        report.summary()
+    );
 }
 
 /// The family gate sends explicit routing jobs: the binary must solve each one

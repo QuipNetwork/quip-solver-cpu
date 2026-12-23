@@ -1,7 +1,9 @@
 //! Protocol conformance: spawn SA and Gibbs miners against quip-solver-conformance.
 
 use quip_proto::v1::RejectReason;
-use quip_solver_conformance::driver::{drive_miner, DriverReport};
+use quip_solver_conformance::driver::{
+    drive_miner, drive_miner_bad_configure, drive_miner_bad_welcome, DriverReport,
+};
 use quip_solver_conformance::solve::{drive_solve, CaseOutcome};
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -46,6 +48,12 @@ async fn assert_solve_conformance(bin: &str) {
         "{bin}:\n{}",
         report.summary()
     );
+    assert_eq!(
+        report.outcome("reversed-beta-range"),
+        Some(&CaseOutcome::Passed),
+        "{bin}:\n{}",
+        report.summary()
+    );
 
     let caps = Command::new(&path).arg("--capabilities").output().unwrap();
     let caps: serde_json::Value = serde_json::from_slice(&caps.stdout).unwrap();
@@ -85,6 +93,11 @@ async fn assert_solve_conformance(bin: &str) {
         assert_eq!(reads.len(), 2, "{bin}");
         for read in reads {
             assert_eq!(read["sampler"]["beta_schedule_type"], "linear", "{bin}");
+            assert_eq!(
+                read["sampler"]["beta_ladder"]["reported_by"], "sampler",
+                "{bin}"
+            );
+            assert_eq!(read["sampler"]["beta_ladder"]["kind"], "linear", "{bin}");
         }
     } else {
         assert_eq!(out.status.code(), Some(64), "{bin}: {stderr}");
@@ -213,26 +226,86 @@ fn capabilities_advertise_the_schedule_feature_and_limits() {
     }
 }
 
-/// The driver cancels `job-cancel` while it runs, so a fast sampler may still
-/// return its `Result` before the `Cancel` lands (`PERMITTED_RESULTS` in
-/// quip-solver-conformance). Any other result outside the five required jobs is
-/// a defect. The callers check that each required job has its result.
-fn assert_only_permitted_results(report: &DriverReport) {
-    const PERMITTED: [&[u8]; 6] = [
-        b"job-1",
+/// A socket path unique to this process, binary, and script.
+fn socket(bin: &str, script: &str) -> String {
+    format!(
+        "unix:///tmp/{bin}-{script}-{}-{}.sock",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )
+}
+
+/// Drive the full session script, then the two protocol 3 refusal scripts:
+/// a version 2 `Welcome` and a `Configure` with a reversed beta range must
+/// each end in `Fatal` and exit 64, and the bad `Configure` must send no
+/// `Ready`.
+async fn assert_session_conformant(bin: &str) {
+    let miner = profile_bin(bin);
+    let report = drive_miner_bounded(&miner, &socket(bin, "conf")).await;
+    assert!(
+        report.is_conformant(),
+        "{bin} session not conformant:\n{}",
+        report.summary()
+    );
+    assert!(
+        report.speaks_beta_ladder(),
+        "{bin}: Hello does not advertise protocol 3"
+    );
+    assert!(
+        report.ladder_conformant(),
+        "{bin}: beta ladder not conformant: results {:?}, rejects {:?}",
+        report.result_job_ids(),
+        report.rejects
+    );
+    for id in [
+        &b"job-1"[..],
         b"job-2",
         b"job-hash",
         b"job-sparse",
         b"job-seeded",
-        b"job-cancel",
-    ];
-    for id in report.result_job_ids() {
+        b"job-ladder-default",
+        b"job-ladder",
+    ] {
         assert!(
-            PERMITTED.contains(&id.as_slice()),
-            "unexpected result for {}",
-            String::from_utf8_lossy(&id)
+            report.result_job_ids().iter().any(|got| got == id),
+            "{bin}: missing result for {}: {:?}",
+            String::from_utf8_lossy(id),
+            report.result_job_ids()
         );
     }
+    assert!(
+        report.has_reject(b"job-bad-h", RejectReason::Malformed),
+        "{bin}: missing MALFORMED reject for job-bad-h: {:?}",
+        report.rejects
+    );
+    assert!(
+        report.has_reject(b"job-gate", RejectReason::UnsupportedKind),
+        "{bin}: missing UNSUPPORTED_KIND reject for job-gate: {:?}",
+        report.rejects
+    );
+    assert!(
+        report.has_reject(b"job-old", RejectReason::Expired),
+        "{bin}: missing EXPIRED reject for job-old: {:?}",
+        report.rejects
+    );
+    assert_eq!(report.exit_code, 0, "{bin}: clean shutdown expected");
+
+    let _guard = GATE.lock().await;
+    let welcome = drive_miner_bad_welcome(&miner, &socket(bin, "welcome")).await;
+    assert!(
+        welcome.bad_welcome_conformant(),
+        "{bin}: a version 2 Welcome must end in Fatal and exit 64:\n{}",
+        welcome.summary()
+    );
+    let configure = drive_miner_bad_configure(&miner, &socket(bin, "configure")).await;
+    assert!(
+        configure.bad_configure_conformant(),
+        "{bin}: a reversed Configure range must end in Fatal and exit 64:\n{}",
+        configure.summary()
+    );
 }
 
 /// Cross-package binary path (deps/ → profile/ → bin). Cargo builds every
@@ -253,117 +326,17 @@ fn profile_bin(name: &str) -> String {
 
 #[tokio::test]
 async fn quip_cpu_sa_passes_conformance() {
-    let miner = profile_bin("quip-cpu-sa");
-    let socket = format!(
-        "/tmp/quip-cpu-sa-conf-{}-{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let report = drive_miner_bounded(&miner, &format!("unix://{socket}")).await;
-    assert!(report.handshake_ok, "SA handshake failed");
-    assert_only_permitted_results(&report);
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-seeded"),
-        "missing result for seeded job-seeded: {:?}",
-        report.result_job_ids()
-    );
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-1"),
-        "missing result for job-1: {:?}",
-        report.result_job_ids()
-    );
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-2"),
-        "missing result for job-2: {:?}",
-        report.result_job_ids()
-    );
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-hash"),
-        "missing result for topology-hash job-hash: {:?}",
-        report.result_job_ids()
-    );
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-sparse"),
-        "missing result for sparse-topology job-sparse: {:?}",
-        report.result_job_ids()
-    );
-    assert!(
-        report.has_reject(b"job-bad-h", RejectReason::Malformed),
-        "missing MALFORMED reject for job-bad-h: {:?}",
-        report.rejects
-    );
-    assert!(
-        report.has_reject(b"job-gate", RejectReason::UnsupportedKind),
-        "missing UNSUPPORTED_KIND reject for job-gate: {:?}",
-        report.rejects
-    );
-    assert!(
-        report.has_reject(b"job-old", RejectReason::Expired),
-        "missing EXPIRED reject for job-old: {:?}",
-        report.rejects
-    );
-    assert_eq!(report.exit_code, 0, "clean shutdown expected");
+    assert_session_conformant("quip-cpu-sa").await;
 }
 
 #[tokio::test]
 async fn quip_cpu_gibbs_passes_conformance() {
-    let miner = profile_bin("quip-cpu-gibbs");
-    let socket = format!(
-        "/tmp/quip-cpu-gibbs-conf-{}-{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let report = drive_miner_bounded(&miner, &format!("unix://{socket}")).await;
-    assert!(report.handshake_ok, "Gibbs handshake failed");
-    assert_only_permitted_results(&report);
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-seeded"),
-        "missing result for seeded job-seeded: {:?}",
-        report.result_job_ids()
-    );
-    assert!(report.result_job_ids().iter().any(|id| id == b"job-1"));
-    assert!(report.result_job_ids().iter().any(|id| id == b"job-2"));
-    assert!(report.result_job_ids().iter().any(|id| id == b"job-hash"));
-    assert!(report.result_job_ids().iter().any(|id| id == b"job-sparse"));
-    assert!(report.has_reject(b"job-bad-h", RejectReason::Malformed));
-    assert!(report.has_reject(b"job-gate", RejectReason::UnsupportedKind));
-    assert!(report.has_reject(b"job-old", RejectReason::Expired));
-    assert_eq!(report.exit_code, 0, "clean shutdown expected");
+    assert_session_conformant("quip-cpu-gibbs").await;
 }
 
 #[tokio::test]
 async fn quip_cpu_sb_passes_conformance() {
-    let miner = profile_bin("quip-cpu-sb");
-    let socket = format!(
-        "/tmp/quip-cpu-sb-conf-{}-{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let report = drive_miner_bounded(&miner, &format!("unix://{socket}")).await;
-    assert!(report.handshake_ok, "SB handshake failed");
-    assert_only_permitted_results(&report);
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-seeded"),
-        "missing result for seeded job-seeded: {:?}",
-        report.result_job_ids()
-    );
-    assert!(report.result_job_ids().iter().any(|id| id == b"job-1"));
-    assert!(report.result_job_ids().iter().any(|id| id == b"job-2"));
-    assert!(report.result_job_ids().iter().any(|id| id == b"job-hash"));
-    assert!(report.result_job_ids().iter().any(|id| id == b"job-sparse"));
-    assert!(report.has_reject(b"job-bad-h", RejectReason::Malformed));
-    assert!(report.has_reject(b"job-gate", RejectReason::UnsupportedKind));
-    assert!(report.has_reject(b"job-old", RejectReason::Expired));
-    assert_eq!(report.exit_code, 0, "clean shutdown expected");
+    assert_session_conformant("quip-cpu-sb").await;
 }
 
 #[test]
@@ -383,10 +356,15 @@ fn capabilities_and_version_and_check() {
             s.contains(&format!("\"algorithm\":\"{algo}\"")),
             "{bin}: {s}"
         );
+        assert!(s.contains("\"protocolVersion\":3"), "{bin}: {s}");
 
         let out = Command::new(&path).arg("--version").output().unwrap();
         assert!(out.status.success());
-        assert!(String::from_utf8(out.stdout).unwrap().contains("protocol"));
+        let version = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            version.trim_end().ends_with("protocol 3"),
+            "{bin}: --version must end with protocol 3: {version}"
+        );
 
         assert!(Command::new(&path)
             .arg("--check")
@@ -402,59 +380,7 @@ fn capabilities_and_version_and_check() {
 #[cfg(feature = "experimental")]
 #[tokio::test]
 async fn quip_cpu_bsb_passes_conformance() {
-    let miner = profile_bin("quip-cpu-bsb");
-    let socket = format!(
-        "/tmp/quip-cpu-bsb-conf-{}-{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let report = drive_miner_bounded(&miner, &format!("unix://{socket}")).await;
-    assert!(report.handshake_ok, "bsb handshake failed");
-    assert_only_permitted_results(&report);
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-seeded"),
-        "missing result for seeded job-seeded: {:?}",
-        report.result_job_ids()
-    );
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-1"),
-        "missing result for job-1: {:?}",
-        report.result_job_ids()
-    );
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-2"),
-        "missing result for job-2: {:?}",
-        report.result_job_ids()
-    );
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-hash"),
-        "missing result for topology-hash job-hash: {:?}",
-        report.result_job_ids()
-    );
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-sparse"),
-        "missing result for sparse-topology job-sparse: {:?}",
-        report.result_job_ids()
-    );
-    assert!(
-        report.has_reject(b"job-bad-h", RejectReason::Malformed),
-        "missing MALFORMED reject for job-bad-h: {:?}",
-        report.rejects
-    );
-    assert!(
-        report.has_reject(b"job-gate", RejectReason::UnsupportedKind),
-        "missing UNSUPPORTED_KIND reject for job-gate: {:?}",
-        report.rejects
-    );
-    assert!(
-        report.has_reject(b"job-old", RejectReason::Expired),
-        "missing EXPIRED reject for job-old: {:?}",
-        report.rejects
-    );
-    assert_eq!(report.exit_code, 0, "clean shutdown expected");
+    assert_session_conformant("quip-cpu-bsb").await;
 }
 
 /// Every experimental binary and the algorithm string it must report. The
@@ -496,10 +422,15 @@ fn experimental_capabilities_and_version_and_check() {
             s.contains(&format!("\"algorithm\":\"{algo}\"")),
             "{bin}: {s}"
         );
+        assert!(s.contains("\"protocolVersion\":3"), "{bin}: {s}");
 
         let out = Command::new(&path).arg("--version").output().unwrap();
         assert!(out.status.success());
-        assert!(String::from_utf8(out.stdout).unwrap().contains("protocol"));
+        let version = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            version.trim_end().ends_with("protocol 3"),
+            "{bin}: --version must end with protocol 3: {version}"
+        );
 
         assert!(Command::new(&path)
             .arg("--check")
@@ -515,59 +446,7 @@ fn experimental_capabilities_and_version_and_check() {
 #[cfg(feature = "experimental")]
 #[tokio::test]
 async fn quip_cpu_hdsb_passes_conformance() {
-    let miner = profile_bin("quip-cpu-hdsb");
-    let socket = format!(
-        "/tmp/quip-cpu-hdsb-conf-{}-{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let report = drive_miner_bounded(&miner, &format!("unix://{socket}")).await;
-    assert!(report.handshake_ok, "HDSB handshake failed");
-    assert_only_permitted_results(&report);
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-seeded"),
-        "missing result for seeded job-seeded: {:?}",
-        report.result_job_ids()
-    );
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-1"),
-        "missing result for job-1: {:?}",
-        report.result_job_ids()
-    );
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-2"),
-        "missing result for job-2: {:?}",
-        report.result_job_ids()
-    );
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-hash"),
-        "missing result for topology-hash job-hash: {:?}",
-        report.result_job_ids()
-    );
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-sparse"),
-        "missing result for sparse-topology job-sparse: {:?}",
-        report.result_job_ids()
-    );
-    assert!(
-        report.has_reject(b"job-bad-h", RejectReason::Malformed),
-        "missing MALFORMED reject for job-bad-h: {:?}",
-        report.rejects
-    );
-    assert!(
-        report.has_reject(b"job-gate", RejectReason::UnsupportedKind),
-        "missing UNSUPPORTED_KIND reject for job-gate: {:?}",
-        report.rejects
-    );
-    assert!(
-        report.has_reject(b"job-old", RejectReason::Expired),
-        "missing EXPIRED reject for job-old: {:?}",
-        report.rejects
-    );
-    assert_eq!(report.exit_code, 0, "clean shutdown expected");
+    assert_session_conformant("quip-cpu-hdsb").await;
 }
 
 /// Heated ballistic SB drives the same protocol surface as the production
@@ -577,59 +456,7 @@ async fn quip_cpu_hdsb_passes_conformance() {
 #[cfg(feature = "experimental")]
 #[tokio::test]
 async fn quip_cpu_hbsb_passes_conformance() {
-    let miner = profile_bin("quip-cpu-hbsb");
-    let socket = format!(
-        "/tmp/quip-cpu-hbsb-conf-{}-{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let report = drive_miner_bounded(&miner, &format!("unix://{socket}")).await;
-    assert!(report.handshake_ok, "HBSB handshake failed");
-    assert_only_permitted_results(&report);
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-seeded"),
-        "missing result for seeded job-seeded: {:?}",
-        report.result_job_ids()
-    );
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-1"),
-        "missing result for job-1: {:?}",
-        report.result_job_ids()
-    );
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-2"),
-        "missing result for job-2: {:?}",
-        report.result_job_ids()
-    );
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-hash"),
-        "missing result for topology-hash job-hash: {:?}",
-        report.result_job_ids()
-    );
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-sparse"),
-        "missing result for sparse-topology job-sparse: {:?}",
-        report.result_job_ids()
-    );
-    assert!(
-        report.has_reject(b"job-bad-h", RejectReason::Malformed),
-        "missing MALFORMED reject for job-bad-h: {:?}",
-        report.rejects
-    );
-    assert!(
-        report.has_reject(b"job-gate", RejectReason::UnsupportedKind),
-        "missing UNSUPPORTED_KIND reject for job-gate: {:?}",
-        report.rejects
-    );
-    assert!(
-        report.has_reject(b"job-old", RejectReason::Expired),
-        "missing EXPIRED reject for job-old: {:?}",
-        report.rejects
-    );
-    assert_eq!(report.exit_code, 0, "clean shutdown expected");
+    assert_session_conformant("quip-cpu-hbsb").await;
 }
 
 /// The tensor-network miner drives the same protocol surface. On the mock
@@ -638,31 +465,7 @@ async fn quip_cpu_hbsb_passes_conformance() {
 #[cfg(feature = "experimental")]
 #[tokio::test]
 async fn quip_cpu_mps_passes_conformance() {
-    let miner = profile_bin("quip-cpu-mps");
-    let socket = format!(
-        "/tmp/quip-cpu-mps-conf-{}-{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let report = drive_miner_bounded(&miner, &format!("unix://{socket}")).await;
-    assert!(report.handshake_ok, "mps handshake failed");
-    assert_only_permitted_results(&report);
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-seeded"),
-        "missing result for seeded job-seeded: {:?}",
-        report.result_job_ids()
-    );
-    assert!(report.result_job_ids().iter().any(|id| id == b"job-1"));
-    assert!(report.result_job_ids().iter().any(|id| id == b"job-2"));
-    assert!(report.result_job_ids().iter().any(|id| id == b"job-hash"));
-    assert!(report.result_job_ids().iter().any(|id| id == b"job-sparse"));
-    assert!(report.has_reject(b"job-bad-h", RejectReason::Malformed));
-    assert!(report.has_reject(b"job-gate", RejectReason::UnsupportedKind));
-    assert!(report.has_reject(b"job-old", RejectReason::Expired));
-    assert_eq!(report.exit_code, 0, "clean shutdown expected");
+    assert_session_conformant("quip-cpu-mps").await;
 }
 
 /// The BP-TNS miner drives the same protocol surface. On the mock
@@ -672,31 +475,7 @@ async fn quip_cpu_mps_passes_conformance() {
 #[cfg(feature = "experimental")]
 #[tokio::test]
 async fn quip_cpu_flatiron_passes_conformance() {
-    let miner = profile_bin("quip-cpu-flatiron");
-    let socket = format!(
-        "/tmp/quip-cpu-flatiron-conf-{}-{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let report = drive_miner_bounded(&miner, &format!("unix://{socket}")).await;
-    assert!(report.handshake_ok, "flatiron handshake failed");
-    assert_only_permitted_results(&report);
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-seeded"),
-        "missing result for seeded job-seeded: {:?}",
-        report.result_job_ids()
-    );
-    assert!(report.result_job_ids().iter().any(|id| id == b"job-1"));
-    assert!(report.result_job_ids().iter().any(|id| id == b"job-2"));
-    assert!(report.result_job_ids().iter().any(|id| id == b"job-hash"));
-    assert!(report.result_job_ids().iter().any(|id| id == b"job-sparse"));
-    assert!(report.has_reject(b"job-bad-h", RejectReason::Malformed));
-    assert!(report.has_reject(b"job-gate", RejectReason::UnsupportedKind));
-    assert!(report.has_reject(b"job-old", RejectReason::Expired));
-    assert_eq!(report.exit_code, 0, "clean shutdown expected");
+    assert_session_conformant("quip-cpu-flatiron").await;
 }
 
 /// Mean-field annealing drives the same protocol surface. It is the same
@@ -705,29 +484,19 @@ async fn quip_cpu_flatiron_passes_conformance() {
 #[cfg(feature = "experimental")]
 #[tokio::test]
 async fn quip_cpu_mfa_passes_conformance() {
-    let miner = profile_bin("quip-cpu-mfa");
-    let socket = format!(
-        "/tmp/quip-cpu-mfa-conf-{}-{}.sock",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let report = drive_miner_bounded(&miner, &format!("unix://{socket}")).await;
-    assert!(report.handshake_ok, "mfa handshake failed");
-    assert_only_permitted_results(&report);
-    assert!(
-        report.result_job_ids().iter().any(|id| id == b"job-seeded"),
-        "missing result for seeded job-seeded: {:?}",
-        report.result_job_ids()
-    );
-    assert!(report.result_job_ids().iter().any(|id| id == b"job-1"));
-    assert!(report.result_job_ids().iter().any(|id| id == b"job-2"));
-    assert!(report.result_job_ids().iter().any(|id| id == b"job-hash"));
-    assert!(report.result_job_ids().iter().any(|id| id == b"job-sparse"));
-    assert!(report.has_reject(b"job-bad-h", RejectReason::Malformed));
-    assert!(report.has_reject(b"job-gate", RejectReason::UnsupportedKind));
-    assert!(report.has_reject(b"job-old", RejectReason::Expired));
-    assert_eq!(report.exit_code, 0, "clean shutdown expected");
+    assert_session_conformant("quip-cpu-mfa").await;
+}
+
+/// Tabulated-threshold SA drives the same protocol surface.
+#[cfg(feature = "experimental")]
+#[tokio::test]
+async fn quip_cpu_fsa_passes_conformance() {
+    assert_session_conformant("quip-cpu-fsa").await;
+}
+
+/// Multi-spin coded SA drives the same protocol surface.
+#[cfg(feature = "experimental")]
+#[tokio::test]
+async fn quip_cpu_msa_passes_conformance() {
+    assert_session_conformant("quip-cpu-msa").await;
 }
