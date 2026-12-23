@@ -20,8 +20,8 @@
 use quip_protocol::scoring::{energy_milli, ENERGY_MILLI_NON_FINITE};
 use quip_solver_core::adapt::AdaptBounds;
 use quip_solver_core::{
-    Algorithm, BackendIdentity, CancelToken, IsingGraph, SampleError, SampleParams, Sampler,
-    SamplerResult, StreamJob, StreamResult,
+    Algorithm, BackendIdentity, BetaLadder, CancelToken, IsingGraph, SampleError, SampleParams,
+    Sampler, SamplerResult, StreamJob, StreamResult,
 };
 use rand::rngs::SmallRng;
 use rand::SeedableRng;
@@ -645,6 +645,10 @@ impl Sampler for SaSampler {
         .unwrap_or_default())
     }
 
+    fn beta_ladder(&self, graph: &IsingGraph, params: &SampleParams) -> Option<BetaLadder> {
+        Some(crate::sampler_core::beta_ladder(graph, params))
+    }
+
     /// One model per core, the same shape as `CpuSampler::stream_width`.
     ///
     /// `num_cpus` from `Configure.backend_toml` replaces host parallelism here,
@@ -895,6 +899,7 @@ mod tests {
                 beta_range: Some((0.05, 4.0)),
                 seed: 7,
                 schedule: quip_solver_core::BetaSchedule::Geometric,
+                ..Default::default()
             };
 
             let t_setup = Instant::now();
@@ -1165,6 +1170,7 @@ mod tests {
             beta_range: Some((0.05, 0.15)),
             seed: 19,
             schedule: quip_solver_core::BetaSchedule::Geometric,
+            ..Default::default()
         };
         let int = IntGraph::from_base(&graph).expect("unit graph");
         let mut rng = SmallRng::seed_from_u64(19 ^ 0x5341_5F54_424C_4531);

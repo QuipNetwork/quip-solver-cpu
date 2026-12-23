@@ -584,6 +584,20 @@ impl Sampler for CpuSampler {
         Ok(sample_ising(graph, params, self.algorithm))
     }
 
+    fn beta_ladder(
+        &self,
+        graph: &IsingGraph,
+        params: &SampleParams,
+    ) -> Option<quip_solver_core::BetaLadder> {
+        if let Some(config) = self.knee_config() {
+            return Some(quip_solver_core::BetaLadder {
+                kind: quip_solver_core::BetaSchedule::Geometric,
+                betas: config.wire_betas(params.num_sweeps),
+            });
+        }
+        Some(sampler_core::beta_ladder(graph, params))
+    }
+
     /// Models to run concurrently.
     ///
     /// SA reads are sequential and cache-local, so one model per core is right:
@@ -678,8 +692,8 @@ impl Sampler for CpuSampler {
 /// width, and the session then logs the designed misdeclaration signal.
 ///
 /// Delegation covers exactly the methods `CpuSampler` overrides (`sample`,
-/// `stream_width`, `apply_config`, `sample_stream`); a new override on
-/// `CpuSampler` needs a matching delegation here.
+/// `beta_ladder`, `stream_width`, `apply_config`, `sample_stream`); a new
+/// override on `CpuSampler` needs a matching delegation here.
 pub struct GibbsCpuSampler(
     /// The wrapped sampler, constructed with [`Algorithm::Gibbs`].
     pub CpuSampler,
@@ -692,6 +706,14 @@ impl Sampler for GibbsCpuSampler {
         params: &SampleParams,
     ) -> Result<Vec<SamplerResult>, SampleError> {
         self.0.sample(graph, params)
+    }
+
+    fn beta_ladder(
+        &self,
+        graph: &IsingGraph,
+        params: &SampleParams,
+    ) -> Option<quip_solver_core::BetaLadder> {
+        self.0.beta_ladder(graph, params)
     }
 
     fn stream_width(&self) -> usize {
@@ -816,6 +838,102 @@ mod tests {
             .count();
         assert_eq!(algorithms.len(), ladder.len() + sb.len() + descent.len());
         assert_eq!(algorithms.len(), bins);
+    }
+
+    /// Every sampler that lists `linear-schedule` reports its own beta ladder
+    /// through `Sampler::beta_ladder`, matching the requested range and
+    /// schedule kind; samplers without a beta ladder report `None`.
+    #[test]
+    fn linear_schedule_samplers_report_their_beta_ladder() {
+        let graph = tiny_ferro();
+        let params = SampleParams {
+            num_reads: 2,
+            num_sweeps: 16,
+            sweeps_per_beta: 2,
+            beta_range: Some((0.25, 4.0)),
+            schedule: quip_solver_core::BetaSchedule::Linear,
+            seed: 1,
+            ..Default::default()
+        };
+        let expected = quip_solver_core::BetaLadder::from_params(&graph, &params);
+        assert_eq!(expected.kind, quip_solver_core::BetaSchedule::Linear);
+        assert_eq!(expected.betas.len(), 8);
+
+        let sa = CpuSampler::new(Algorithm::Sa);
+        let gibbs = GibbsCpuSampler(CpuSampler::new(Algorithm::Gibbs));
+        let fsa = SaSampler::new(SaVariant::Tabulated);
+        let msa = SaSampler::new(SaVariant::MultiSpin);
+        let mps = MpsSampler::new(MpsConfig::from_env(8));
+        let flatiron = FlatironSampler::new(FlatironConfig::new(8));
+        let otsuka = OtsukaSampler::new();
+        let ice_sat = IceSatSampler::new(None, None);
+        let dimer = DimerSampler::new();
+
+        for (name, got) in [
+            ("sa", sa.beta_ladder(&graph, &params)),
+            ("gibbs", gibbs.beta_ladder(&graph, &params)),
+            ("fsa", fsa.beta_ladder(&graph, &params)),
+            ("msa", msa.beta_ladder(&graph, &params)),
+            ("mps", mps.beta_ladder(&graph, &params)),
+            ("flatiron", flatiron.beta_ladder(&graph, &params)),
+            ("otsuka", otsuka.beta_ladder(&graph, &params)),
+            ("ice-sat", ice_sat.beta_ladder(&graph, &params)),
+            ("dimer", dimer.beta_ladder(&graph, &params)),
+        ] {
+            let got = got.unwrap_or_else(|| {
+                assert_eq!(name, "must report a beta ladder");
+                unreachable!()
+            });
+            assert_eq!(got.kind, expected.kind, "{name}");
+            assert_eq!(got.betas, expected.betas, "{name}");
+        }
+
+        // Knee SA reports its own piecewise geometric ladder.
+        let knee_cfg = SaScheduleConfig {
+            schedule: SaSchedule::Knee,
+            ..SaScheduleConfig::default()
+        };
+        let knee = CpuSampler::new(Algorithm::Sa).with_sa_config(knee_cfg.clone());
+        let knee_got = knee
+            .beta_ladder(&graph, &params)
+            .expect("knee SA reports its ladder");
+        assert_eq!(knee_got.kind, quip_solver_core::BetaSchedule::Geometric);
+        assert_eq!(knee_got.betas, knee_cfg.wire_betas(params.num_sweeps));
+
+        // Tensor-network kernels cap the Trotter phase at MAX_TROTTER_STEPS.
+        let long_params = SampleParams {
+            num_sweeps: 512,
+            ..params.clone()
+        };
+        let mps_long = mps
+            .beta_ladder(&graph, &long_params)
+            .expect("mps reports capped ladder");
+        assert_eq!(mps_long.betas.len(), 256 / long_params.sweeps_per_beta);
+        assert_eq!(flatiron.beta_ladder(&graph, &long_params), Some(mps_long));
+
+        // Non-ladder samplers leave `beta_ladder` as `None`.
+        let sb = SbSampler::new(DSB);
+        let greedy = GreedySampler::new();
+        let pairworm = PairWormSampler::new();
+        let tileworm = TileWormSampler::new();
+        let gadget = GadgetRepairSampler::new();
+        let flow = FlowSampler::new();
+        let routing = RoutingSampler::new();
+        let flow_loops = FlowLoopsSampler::new();
+        let dipolar = DipolarSampler::new();
+        for (name, got) in [
+            ("sb", sb.beta_ladder(&graph, &params)),
+            ("greedy", greedy.beta_ladder(&graph, &params)),
+            ("pairworm", pairworm.beta_ladder(&graph, &params)),
+            ("tileworm", tileworm.beta_ladder(&graph, &params)),
+            ("gadget-repair", gadget.beta_ladder(&graph, &params)),
+            ("flow", flow.beta_ladder(&graph, &params)),
+            ("routing", routing.beta_ladder(&graph, &params)),
+            ("flow-loops", flow_loops.beta_ladder(&graph, &params)),
+            ("dipolar", dipolar.beta_ladder(&graph, &params)),
+        ] {
+            assert!(got.is_none(), "{name} has no beta ladder");
+        }
     }
 
     #[test]

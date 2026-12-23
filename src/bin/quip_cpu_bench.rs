@@ -8,7 +8,7 @@ use clap::Parser;
 use quip_solver_cpu::bench::{run_bench, BenchArgs, SourceKind};
 
 #[derive(Parser)]
-#[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 1"))]
+#[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 3"))]
 struct Cli {
     /// Synthetic node count (mutually exclusive with --source).
     #[arg(long)]

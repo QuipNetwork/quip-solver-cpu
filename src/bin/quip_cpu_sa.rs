@@ -6,7 +6,7 @@ use quip_solver_cpu::{Algorithm, CpuSampler, SaScheduleConfig, CPU_SA_IDENTITY};
 use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 1"))]
+#[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 3"))]
 #[command(about = None, long_about = None)]
 struct Cli {
     #[command(flatten)]

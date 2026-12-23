@@ -15,8 +15,8 @@ use quip_solver_core::ising_generators::ice::twisted_dimer::local_gauges;
 use quip_solver_core::ising_generators::ice::TWISTED_DIMER_V1;
 use quip_solver_core::ising_generators::instance::Instance;
 use quip_solver_core::{
-    BackendIdentity, CancelToken, IsingGraph, SampleError, SampleParams, Sampler, SamplerResult,
-    StreamResult, WarmStart, WarmStreamJob,
+    BackendIdentity, BetaLadder, CancelToken, IsingGraph, SampleError, SampleParams, Sampler,
+    SamplerResult, StreamResult, WarmStart, WarmStreamJob,
 };
 
 use super::otsuka::{
@@ -219,6 +219,10 @@ impl Sampler for OtsukaSampler {
     ) -> Result<Vec<SamplerResult>, SampleError> {
         check_sample_size(graph.h.len(), graph.edges.len())?;
         Ok(sample_ising(graph, params, crate::Algorithm::Sa))
+    }
+
+    fn beta_ladder(&self, graph: &IsingGraph, params: &SampleParams) -> Option<BetaLadder> {
+        Some(crate::sampler_core::beta_ladder(graph, params))
     }
 
     fn accepts_family_metadata() -> bool {

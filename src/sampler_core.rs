@@ -19,8 +19,9 @@
 
 use quip_protocol::scoring::energy_milli;
 use quip_solver_core::beta::default_ising_beta_range;
-use quip_solver_core::BetaSchedule;
-use quip_solver_core::{Algorithm, CancelToken, IsingGraph, SampleParams, SamplerResult};
+use quip_solver_core::{
+    Algorithm, BetaLadder, BetaSchedule, CancelToken, IsingGraph, SampleParams, SamplerResult,
+};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use tracing::{info_span, trace_span};
@@ -135,6 +136,15 @@ pub(crate) fn build_beta_schedule(graph: &IsingGraph, params: &SampleParams) -> 
         .beta_range
         .unwrap_or_else(|| default_ising_beta_range(graph));
     params.schedule.build(hot, cold, num_betas)
+}
+
+/// The beta ladder [`build_beta_schedule`] builds for `params`, packaged for
+/// [`quip_solver_core::Sampler::beta_ladder`].
+pub(crate) fn beta_ladder(graph: &IsingGraph, params: &SampleParams) -> BetaLadder {
+    BetaLadder {
+        kind: params.schedule,
+        betas: build_beta_schedule(graph, params),
+    }
 }
 
 /// Beta schedule for a seeded run: the same ladder, entered part of the way up.
