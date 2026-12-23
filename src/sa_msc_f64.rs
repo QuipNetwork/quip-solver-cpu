@@ -950,6 +950,7 @@ mod tests {
             seed: 19,
             beta_range: Some((0.1, 10.0)),
             schedule: quip_solver_core::BetaSchedule::Geometric,
+            ..Default::default()
         };
         let start = SeededStart {
             spins: &seeds,

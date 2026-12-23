@@ -189,6 +189,12 @@ async fn plain_jobs_pass_the_session_conformance() {
     assert!(report.has_reject(b"job-bad-h", RejectReason::Malformed));
     assert!(report.has_reject(b"job-gate", RejectReason::UnsupportedKind));
     assert!(report.has_reject(b"job-old", RejectReason::Expired));
+    assert!(report.speaks_beta_ladder(), "expected protocol 3");
+    assert!(
+        report.ladder_conformant(),
+        "beta ladder failed:\n{}",
+        report.summary()
+    );
     assert_eq!(report.exit_code, 0, "clean shutdown expected");
 }
 

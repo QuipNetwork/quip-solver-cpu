@@ -131,7 +131,7 @@ impl SaScheduleConfig {
         b / self.knee_unit_milli
     }
 
-    fn wire_betas(&self, sweeps: usize) -> Vec<f64> {
+    pub(crate) fn wire_betas(&self, sweeps: usize) -> Vec<f64> {
         (0..sweeps)
             .map(|k| self.beta_at(k as f64 / sweeps.saturating_sub(1).max(1) as f64) * 1000.0)
             .collect()

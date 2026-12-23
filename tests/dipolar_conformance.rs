@@ -139,6 +139,12 @@ async fn plain_jobs_are_solved_and_the_session_survives() {
     }
     assert!(report.has_reject(b"job-bad-h", RejectReason::Malformed));
     assert!(report.has_reject(b"job-old", RejectReason::Expired));
+    assert!(report.speaks_beta_ladder(), "expected protocol 3");
+    assert!(
+        report.ladder_conformant(),
+        "beta ladder failed:\n{}",
+        report.summary()
+    );
     assert!(report.ping_acked);
     assert_eq!(report.exit_code, 0, "clean shutdown expected");
 }

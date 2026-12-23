@@ -5,8 +5,8 @@
 //! only the shared streaming pump and the greedy polish.
 
 use quip_solver_core::{
-    BackendIdentity, CancelToken, IsingGraph, SampleError, SampleParams, Sampler, SamplerResult,
-    StreamJob, StreamResult,
+    BackendIdentity, BetaLadder, CancelToken, IsingGraph, SampleError, SampleParams, Sampler,
+    SamplerResult, StreamJob, StreamResult,
 };
 
 use crate::flatiron::{sample_ising_flatiron, FlatironConfig};
@@ -66,6 +66,10 @@ impl Sampler for FlatironSampler {
         params: &SampleParams,
     ) -> Result<Vec<SamplerResult>, SampleError> {
         Ok(sample_ising_flatiron(graph, params, &self.cfg))
+    }
+
+    fn beta_ladder(&self, graph: &IsingGraph, params: &SampleParams) -> Option<BetaLadder> {
+        Some(crate::mps::schedule::beta_ladder(graph, params))
     }
 
     /// One model per core, matching the other CPU backends.

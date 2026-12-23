@@ -139,7 +139,25 @@ The accepted-rate and paired best-energy comparison that decide H3 run through
 the campaign analysis script rather than through this repository.
 
 The Quip solver contract (`quip-proto`, `quip-protocol`, `quip-solver-core`)
-comes from crates.io at version 0.0.15.
+comes from crates.io at version 0.0.18. It speaks protocol version 3. A
+miner refuses a coordinator that answers with version 2, so update the
+coordinator before deploying the miners.
+
+A version 3 coordinator can send a beta range and a schedule kind. The session
+takes each value from the first source that has it:
+
+1. The job (`IsingProblem.beta_range` and `IsingProblem.beta_schedule`), for
+   one model.
+2. `Configure` (`Configure.beta_range` and `Configure.beta_schedule`), for the
+   session. These defaults also apply to `ISING_GENERATE` salts.
+3. The range that the miner derives from the coefficients of the model, and a
+   geometric schedule.
+
+A range is valid when both ends are finite and `0 < hot <= cold`. The session
+rejects a job with a range or schedule that is not valid as `MALFORMED`. A
+`Configure` with one ends the session with `Fatal` and exit 64. Only the
+binaries whose kernels anneal a beta ladder list `linear-schedule` in
+`Capabilities.features`.
 
 Every binary except `quip-cpu-otsuka`, `quip-cpu-ice-sat`, `quip-cpu-greedy`, `quip-cpu-pairworm`, `quip-cpu-dimer`, `quip-cpu-flow`, `quip-cpu-tileworm`, `quip-cpu-gadget-repair`, `quip-cpu-routing`, `quip-cpu-flow-loops`, and `quip-cpu-dipolar` declares the generic family tier: no
 `solver_id` and no generated or accepted problem family, because none links a
