@@ -14,7 +14,7 @@
 //! correct at any valid colouring, so the extra classes cost sweep time rather
 //! than correctness.
 
-use crate::sampler_core::CpuGraph;
+use crate::kernel_common::CpuGraph;
 
 /// A valid partition of the graph's nodes into independent sets.
 #[derive(Debug)]

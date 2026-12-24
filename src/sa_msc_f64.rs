@@ -217,11 +217,9 @@ fn workspace_bytes(nodes: usize, edges: usize, reads: usize, words: usize) -> Op
         .checked_add(reads.checked_mul(8)?)?;
     let coloring = nodes.checked_mul(8)?;
     let streams = words.checked_mul(size_of::<SmallRng>())?;
-    csr.checked_add(packed)?
-        .checked_add(output)?
-        .checked_add(coloring)?
-        .checked_add(streams)?
-        .checked_add(LANES * 8)
+    [csr, packed, output, coloring, streams, LANES * 8]
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)
 }
 
 pub(crate) fn check_workspace(
@@ -237,6 +235,77 @@ pub(crate) fn check_workspace(
         });
     }
     Ok(needed)
+}
+
+fn check_coefficients(graph: &IsingGraph) -> Result<(), FloatMsaError> {
+    let mut sum = 0.0f64;
+    for (i, &h) in graph.h.iter().enumerate() {
+        check_coefficient("h", i, h)?;
+        sum += h.abs();
+    }
+    for (k, &j) in graph.j.iter().enumerate() {
+        check_coefficient("J", k, j)?;
+        sum += j.abs();
+    }
+    if sum > MAX_COEFFICIENT_SUM {
+        return invalid(format!(
+            "sum |h| + sum |J| = {sum} exceeds the cap of {MAX_COEFFICIENT_SUM}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_edges(graph: &IsingGraph, nodes: usize) -> Result<(), FloatMsaError> {
+    let mut pairs = Vec::with_capacity(graph.edges.len());
+    for (k, &(u, v)) in graph.edges.iter().enumerate() {
+        if u >= nodes || v >= nodes {
+            return invalid(format!("edge {k} has an endpoint outside 0..{nodes}"));
+        }
+        if u == v {
+            return invalid(format!("edge {k} is a self-loop on node {u}"));
+        }
+        pairs.push((u.min(v), u.max(v)));
+    }
+    pairs.sort_unstable();
+    for w in pairs.windows(2) {
+        if w[0] == w[1] {
+            let (u, v) = w[0];
+            return invalid(format!("edge ({u}, {v}) is repeated"));
+        }
+    }
+    Ok(())
+}
+
+fn check_beta_range(hot: f64, cold: f64) -> Result<(), FloatMsaError> {
+    check_beta("hot", hot)?;
+    check_beta("cold", cold)?;
+    if hot > cold {
+        return invalid(format!(
+            "beta_range runs backwards: hot {hot} is above cold {cold}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_start(s: SeededStart<'_>, reads: usize, nodes: usize) -> Result<(), FloatMsaError> {
+    if let Some(beta) = s.start_beta {
+        check_beta("start", beta)?;
+    }
+    if s.spins.len() > reads {
+        return invalid(format!("{} seeds for {reads} reads", s.spins.len()));
+    }
+    for (i, state) in s.spins.iter().enumerate() {
+        if state.len() != nodes {
+            return invalid(format!(
+                "seed {i} has {} spins; the problem has {nodes} nodes",
+                state.len()
+            ));
+        }
+        if state.iter().any(|&v| v != 1 && v != -1) {
+            return invalid(format!("seed {i} holds a value other than -1 or +1"));
+        }
+    }
+    Ok(())
 }
 
 fn validate(
@@ -255,68 +324,15 @@ fn validate(
         return invalid(format!("num_reads must be in 1..={MAX_READS}; got {reads}"));
     }
     let needed = check_workspace(nodes, edges, reads)?;
-
-    let mut sum = 0.0f64;
-    for (i, &h) in graph.h.iter().enumerate() {
-        check_coefficient("h", i, h)?;
-        sum += h.abs();
-    }
-    for (k, &j) in graph.j.iter().enumerate() {
-        check_coefficient("J", k, j)?;
-        sum += j.abs();
-    }
-    if sum > MAX_COEFFICIENT_SUM {
-        return invalid(format!(
-            "sum |h| + sum |J| = {sum} exceeds the cap of {MAX_COEFFICIENT_SUM}"
-        ));
-    }
-
-    let mut pairs = Vec::with_capacity(edges);
-    for (k, &(u, v)) in graph.edges.iter().enumerate() {
-        if u >= nodes || v >= nodes {
-            return invalid(format!("edge {k} has an endpoint outside 0..{nodes}"));
-        }
-        if u == v {
-            return invalid(format!("edge {k} is a self-loop on node {u}"));
-        }
-        pairs.push((u.min(v), u.max(v)));
-    }
-    pairs.sort_unstable();
-    for w in pairs.windows(2) {
-        if w[0] == w[1] {
-            let (u, v) = w[0];
-            return invalid(format!("edge ({u}, {v}) is repeated"));
-        }
-    }
+    check_coefficients(graph)?;
+    check_edges(graph, nodes)?;
 
     let (hot, cold) = params
         .beta_range
         .unwrap_or_else(|| default_ising_beta_range(graph));
-    check_beta("hot", hot)?;
-    check_beta("cold", cold)?;
-    if hot > cold {
-        return invalid(format!(
-            "beta_range runs backwards: hot {hot} is above cold {cold}"
-        ));
-    }
+    check_beta_range(hot, cold)?;
     if let Some(s) = start {
-        if let Some(beta) = s.start_beta {
-            check_beta("start", beta)?;
-        }
-        if s.spins.len() > reads {
-            return invalid(format!("{} seeds for {reads} reads", s.spins.len()));
-        }
-        for (i, state) in s.spins.iter().enumerate() {
-            if state.len() != nodes {
-                return invalid(format!(
-                    "seed {i} has {} spins; the problem has {nodes} nodes",
-                    state.len()
-                ));
-            }
-            if state.iter().any(|&v| v != 1 && v != -1) {
-                return invalid(format!("seed {i} holds a value other than -1 or +1"));
-            }
-        }
+        check_start(s, reads, nodes)?;
     }
 
     let words = reads.div_ceil(LANES);

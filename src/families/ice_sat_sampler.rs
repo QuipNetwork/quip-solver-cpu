@@ -26,7 +26,7 @@ use quip_solver_core::{
 use super::ice_sat::{decode, encode, strong_layer_holds, Kissat, RunError, Strong, Verdict};
 use super::otsuka_sampler::{parse_pairs, section, PAIRS_SECTION};
 use crate::sampler_core::{sample_ising, sample_ising_cancellable};
-use crate::{check_sample_size, run_job_pump, NumCpusError, StreamKernelError};
+use crate::{check_sample_size, run_job_pump, StreamKernelError};
 
 /// The stable id of this binary (FAM-60).
 pub const ICE_SAT_SOLVER_ID: &str = "quip-cpu-ice-sat/1";
@@ -363,23 +363,12 @@ impl Sampler for IceSatSampler {
     }
 
     fn apply_config(&self, backend_toml: &str) {
-        let config: IceSatConfig = if backend_toml.trim().is_empty() {
-            IceSatConfig::default()
-        } else {
-            match toml::from_str(backend_toml) {
-                Ok(config) => config,
-                Err(_) => crate::reject_num_cpus(NumCpusError::InvalidToml),
-            }
-        };
-        crate::warn_cpu_unknown_fields(config.unknown.keys());
-        match crate::check_num_cpus(config.num_cpus) {
-            Ok(Some(requested)) => crate::store_num_cpus(&self.num_cpus, requested),
-            Ok(None) => {}
-            Err(e) => {
-                tracing::error!(error = %e, "cpu num_cpus rejected");
-                crate::reject_num_cpus(e);
-            }
-        }
+        let config: IceSatConfig = crate::cpu_config::parse_family_toml(
+            backend_toml,
+            &self.num_cpus,
+            |config: &IceSatConfig| config.num_cpus,
+            |config| &config.unknown,
+        );
         self.configure(&config);
     }
 

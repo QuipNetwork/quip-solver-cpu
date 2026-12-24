@@ -332,6 +332,68 @@ fn check_pairs(
     Ok(pairs)
 }
 
+/// The model size, weights, fields, and list lengths, in [`GraphError`] order.
+fn check_shape(
+    model: &Model<'_>,
+    motifs: &Motifs<'_>,
+    weights: Weights,
+    n: usize,
+) -> Result<(), GraphError> {
+    if n == 0 {
+        return Err(GraphError::Empty);
+    }
+    if n > MAX_NODES {
+        return Err(GraphError::TooLarge);
+    }
+    if !weights.is_valid() {
+        return Err(GraphError::Weights);
+    }
+    if model.h_milli.iter().any(|&h| h != 0) {
+        return Err(GraphError::Fields);
+    }
+    if model.edges.len() != model.j_milli.len() || motifs.tiles.len() != motifs.gauges.len() {
+        return Err(GraphError::Lengths);
+    }
+    Ok(())
+}
+
+/// The couplings outside every motif, plus the residual pair and tile
+/// couplings the weights leave. A strong coupling outside a motif is refused.
+fn check_weak_edges(
+    edges: &[Edge],
+    strong: &[bool],
+    pairs: &[(u32, u32)],
+    tiles: &[Tile],
+    weights: Weights,
+) -> Result<Vec<Edge>, GraphError> {
+    let mut weak_edges = Vec::new();
+    for (at, (&edge, &is_strong)) in edges.iter().zip(strong).enumerate() {
+        if is_strong {
+            continue;
+        }
+        if edge.2.abs() >= STRONG_MILLI {
+            return Err(GraphError::StrongEdge { index: at });
+        }
+        weak_edges.push(edge);
+    }
+    let pair_residual = weights.pair_milli - 1000;
+    if pair_residual != 0 {
+        weak_edges.extend(pairs.iter().map(|&(u, v)| (u, v, pair_residual)));
+    }
+    let tile_residual = 1000 - weights.tile_milli;
+    if tile_residual != 0 {
+        for tile in tiles {
+            for a in 0..4 {
+                for b in a + 1..4 {
+                    let j = tile_residual * i32::from(tile.gauge[a] * tile.gauge[b]);
+                    weak_edges.push((tile.nodes[a], tile.nodes[b], j));
+                }
+            }
+        }
+    }
+    Ok(weak_edges)
+}
+
 impl OtsukaGraph {
     /// Validate `model` against `motifs` and split its couplings.
     ///
@@ -345,50 +407,12 @@ impl OtsukaGraph {
         weights: Weights,
     ) -> Result<Self, GraphError> {
         let n = model.h_milli.len();
-        if n == 0 {
-            return Err(GraphError::Empty);
-        }
-        if n > MAX_NODES {
-            return Err(GraphError::TooLarge);
-        }
-        if !weights.is_valid() {
-            return Err(GraphError::Weights);
-        }
-        if model.h_milli.iter().any(|&h| h != 0) {
-            return Err(GraphError::Fields);
-        }
-        if model.edges.len() != model.j_milli.len() || motifs.tiles.len() != motifs.gauges.len() {
-            return Err(GraphError::Lengths);
-        }
+        check_shape(model, motifs, weights, n)?;
         let (edges, index) = check_edges(model, n)?;
         let mut strong = vec![false; edges.len()];
         let tiles = check_tiles(motifs, n, &edges, &index, &mut strong)?;
         let pairs = check_pairs(motifs, n, &edges, &index, &mut strong)?;
-        let mut weak_edges = Vec::new();
-        for (at, (&edge, &is_strong)) in edges.iter().zip(&strong).enumerate() {
-            if is_strong {
-                continue;
-            }
-            if edge.2.abs() >= STRONG_MILLI {
-                return Err(GraphError::StrongEdge { index: at });
-            }
-            weak_edges.push(edge);
-        }
-        let pair_residual = weights.pair_milli - 1000;
-        if pair_residual != 0 {
-            weak_edges.extend(pairs.iter().map(|&(u, v)| (u, v, pair_residual)));
-        }
-        let tile_residual = 1000 - weights.tile_milli;
-        if tile_residual != 0 {
-            for tile in &tiles {
-                for a in 0..4 {
-                    for b in a + 1..4 {
-                        let j = tile_residual * i32::from(tile.gauge[a] * tile.gauge[b]);
-                        weak_edges.push((tile.nodes[a], tile.nodes[b], j));
-                    }
-                }
-            }
-        }
+        let weak_edges = check_weak_edges(&edges, &strong, &pairs, &tiles, weights)?;
         Ok(Self {
             n,
             tiles,

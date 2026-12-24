@@ -37,7 +37,7 @@ use rand::rngs::SmallRng;
 use rand::Rng;
 use tracing::trace_span;
 
-use crate::sampler_core::{
+use crate::kernel_common::{
     around, random_spins, sit_out_from_draw, sweep_sit_out, SampleCancelled, NO_SIT_OUT,
 };
 
@@ -70,11 +70,89 @@ pub(crate) struct IntGraph {
     max_field: usize,
 }
 
+/// Every field as an `i8`, or `None` when one is not a whole number within
+/// [`MAX_FIELD`].
+fn check_int_fields(g: &IsingGraph) -> Option<Vec<i8>> {
+    let mut h = Vec::with_capacity(g.h.len());
+    for &hi in &g.h {
+        if !hi.is_finite() || hi.fract() != 0.0 || hi.abs() > MAX_FIELD as f64 {
+            return None;
+        }
+        h.push(hi as i8);
+    }
+    Some(h)
+}
+
+/// Kept-edge degree of each node, or `None` when a kept coupling is not
+/// `+1`, `-1`, or `0`.
+fn check_unit_degrees(g: &IsingGraph, n: usize) -> Option<Vec<u32>> {
+    let mut deg = vec![0u32; n];
+    for (k, &(u, v)) in g.edges.iter().enumerate() {
+        if u >= n || v >= n || u == v {
+            continue;
+        }
+        let coup = g.j.get(k).copied().unwrap_or(0.0);
+        // A zero coupling adds nothing to either endpoint's effective
+        // field, so dropping the edge leaves both kernels computing the
+        // same integers and keeps this path available.
+        if coup == 0.0 {
+            continue;
+        }
+        if coup != 1.0 && coup != -1.0 {
+            return None;
+        }
+        deg[u] += 1;
+        deg[v] += 1;
+    }
+    Some(deg)
+}
+
+/// CSR row offsets and packed neighbor entries for the kept edges.
+fn pack_neighbors(g: &IsingGraph, n: usize, deg: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let mut nbr_start = vec![0u32; n + 1];
+    for i in 0..n {
+        nbr_start[i + 1] = nbr_start[i] + deg[i];
+    }
+    let total = nbr_start[n] as usize;
+    let mut nbr = vec![0u32; total];
+    let mut cursor: Vec<u32> = nbr_start[..n].to_vec();
+    for (k, &(u, v)) in g.edges.iter().enumerate() {
+        if u >= n || v >= n || u == v {
+            continue;
+        }
+        let coup = g.j.get(k).copied().unwrap_or(0.0);
+        if coup == 0.0 {
+            continue;
+        }
+        let sign = if coup < 0.0 { SIGN_BIT } else { 0 };
+        let pu = cursor[u] as usize;
+        nbr[pu] = (v as u32) | sign;
+        cursor[u] += 1;
+        let pv = cursor[v] as usize;
+        nbr[pv] = (u as u32) | sign;
+        cursor[v] += 1;
+    }
+    (nbr_start, nbr)
+}
+
+/// `max_i (|h_i| + deg_i)`, or `None` when it exceeds [`MAX_FIELD`].
+fn check_max_field(h: &[i8], deg: &[u32]) -> Option<usize> {
+    let mut max_field = 0usize;
+    for i in 0..h.len() {
+        let reach = usize::from(h[i].unsigned_abs()) + deg[i] as usize;
+        max_field = max_field.max(reach);
+    }
+    if max_field > MAX_FIELD {
+        return None;
+    }
+    Some(max_field)
+}
+
 impl IntGraph {
     /// Build the integer view, or `None` when `g` violates a precondition.
     ///
     /// Edges are skipped on exactly the same conditions as
-    /// [`crate::sampler_core::CpuGraph`] (out-of-range endpoint, self-loop) so
+    /// [`crate::kernel_common::CpuGraph`] (out-of-range endpoint, self-loop) so
     /// the two kernels see the same adjacency. A skipped edge's coupling is
     /// never inspected, so a self-loop with a non-unit coupling does not force
     /// the fallback.
@@ -86,65 +164,10 @@ impl IntGraph {
             return None;
         }
 
-        let mut h = Vec::with_capacity(n);
-        for &hi in &g.h {
-            if !hi.is_finite() || hi.fract() != 0.0 || hi.abs() > MAX_FIELD as f64 {
-                return None;
-            }
-            h.push(hi as i8);
-        }
-
-        let mut deg = vec![0u32; n];
-        for (k, &(u, v)) in g.edges.iter().enumerate() {
-            if u >= n || v >= n || u == v {
-                continue;
-            }
-            let coup = g.j.get(k).copied().unwrap_or(0.0);
-            // A zero coupling adds nothing to either endpoint's effective
-            // field, so dropping the edge leaves both kernels computing the
-            // same integers and keeps this path available.
-            if coup == 0.0 {
-                continue;
-            }
-            if coup != 1.0 && coup != -1.0 {
-                return None;
-            }
-            deg[u] += 1;
-            deg[v] += 1;
-        }
-
-        let mut nbr_start = vec![0u32; n + 1];
-        for i in 0..n {
-            nbr_start[i + 1] = nbr_start[i] + deg[i];
-        }
-        let total = nbr_start[n] as usize;
-        let mut nbr = vec![0u32; total];
-        let mut cursor: Vec<u32> = nbr_start[..n].to_vec();
-        for (k, &(u, v)) in g.edges.iter().enumerate() {
-            if u >= n || v >= n || u == v {
-                continue;
-            }
-            let coup = g.j.get(k).copied().unwrap_or(0.0);
-            if coup == 0.0 {
-                continue;
-            }
-            let sign = if coup < 0.0 { SIGN_BIT } else { 0 };
-            let pu = cursor[u] as usize;
-            nbr[pu] = (v as u32) | sign;
-            cursor[u] += 1;
-            let pv = cursor[v] as usize;
-            nbr[pv] = (u as u32) | sign;
-            cursor[v] += 1;
-        }
-
-        let mut max_field = 0usize;
-        for i in 0..n {
-            let reach = usize::from(h[i].unsigned_abs()) + deg[i] as usize;
-            max_field = max_field.max(reach);
-        }
-        if max_field > MAX_FIELD {
-            return None;
-        }
+        let h = check_int_fields(g)?;
+        let deg = check_unit_degrees(g, n)?;
+        let (nbr_start, nbr) = pack_neighbors(g, n, &deg);
+        let max_field = check_max_field(&h, &deg)?;
 
         Some(Self {
             h,
@@ -370,7 +393,7 @@ pub(crate) fn fill_threshold_row(beta: f64, cut: &mut [u64], rng: &mut SmallRng,
 ///
 /// The low bits are the sweep's cyclic shift into the threshold table. The
 /// high bits pick the node the sweep leaves out
-/// ([`crate::sampler_core::sit_out_from_draw`]).
+/// ([`crate::kernel_common::sit_out_from_draw`]).
 ///
 /// Drawn up front so the annealing core is a pure function of its inputs.
 pub(crate) fn sweep_draws(rungs: usize, sweeps_per_beta: usize, rng: &mut SmallRng) -> Vec<u64> {
@@ -656,7 +679,7 @@ mod tests {
         let table = acceptance_table(&betas, int.row_len()).expect("short ladder");
         let spins = anneal_one_read_int(&int, &table, 1, &mut rng, None).expect("no cancel token");
         for v in 0..int.num_nodes() {
-            let f = crate::sampler_core::effective_field(v, &spins, &cpu);
+            let f = crate::kernel_common::effective_field(v, &spins, &cpu);
             assert!(
                 f.abs() <= int.max_field as f64,
                 "node {v} field {f} exceeds max_field {}",

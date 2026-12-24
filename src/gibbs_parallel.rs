@@ -25,7 +25,7 @@ use quip_protocol::scoring::energy_milli;
 use quip_solver_core::{IsingGraph, SampleParams, SamplerResult};
 
 use crate::coloring::Coloring;
-use crate::sampler_core::CpuGraph;
+use crate::kernel_common::CpuGraph;
 
 /// Default workers per model.
 ///
@@ -313,9 +313,9 @@ pub fn sample_gibbs_with(
             return Err(ConfigError::TooManyColors { needed, allowed });
         }
     }
-    let betas = crate::sampler_core::build_beta_schedule(graph, params);
+    let betas = crate::kernel_common::build_beta_schedule(graph, params);
     let sweeps_per_beta =
-        crate::sampler_core::effective_sweeps_per_beta(params.num_sweeps, params.sweeps_per_beta);
+        crate::kernel_common::effective_sweeps_per_beta(params.num_sweeps, params.sweeps_per_beta);
     let n = cpu.num_nodes();
     let num_reads = params.num_reads.max(1);
 
@@ -382,7 +382,7 @@ pub fn sample_gibbs_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sampler_core::CpuGraph;
+    use crate::kernel_common::CpuGraph;
     use quip_solver_core::IsingGraph;
 
     fn atomics(vals: &[i8]) -> Vec<AtomicI8> {

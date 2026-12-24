@@ -153,6 +153,72 @@ impl WeightedGraph {
     }
 }
 
+/// Each block has two through eight distinct, in-range nodes.
+fn check_block_nodes(graph: &WeightedGraph, groups: &[Vec<usize>]) -> Result<(), DimerError> {
+    for nodes in groups {
+        if !(2..=MAX_BLOCK_SPINS).contains(&nodes.len()) {
+            return invalid("weighted blocks must have two through eight spins");
+        }
+        for (position, &node) in nodes.iter().enumerate() {
+            if node >= graph.neighbors.len() || nodes[..position].contains(&node) {
+                return invalid("invalid or repeated node in a block definition");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The bonds between members of one block, as `(position, position, J)`.
+fn internal_bonds(graph: &WeightedGraph, nodes: &[usize]) -> Vec<(usize, usize, i32)> {
+    let mut internal = Vec::new();
+    for (i, &u) in nodes.iter().enumerate() {
+        for &(v, j) in &graph.neighbors[u] {
+            if let Some(k) = nodes.iter().position(|&node| node == v) {
+                if i < k {
+                    internal.push((i, k, j));
+                }
+            }
+        }
+    }
+    internal
+}
+
+/// The nonzero bonds connect every member of a block of `len` spins.
+fn check_connected(len: usize, internal: &[(usize, usize, i32)]) -> Result<(), DimerError> {
+    let mut reached = vec![false; len];
+    reached[0] = true;
+    for _ in 1..len {
+        for &(u, v, j) in internal {
+            if j != 0 && (reached[u] || reached[v]) {
+                reached[u] = true;
+                reached[v] = true;
+            }
+        }
+    }
+    if reached.iter().any(|&value| !value) {
+        return invalid("each block must be connected by its bonds");
+    }
+    Ok(())
+}
+
+/// The internal energy of each of the `2^len` block states.
+fn block_energies(len: usize, internal: &[(usize, usize, i32)]) -> Vec<i32> {
+    (0..1usize << len)
+        .map(|bits| {
+            internal
+                .iter()
+                .map(|&(u, v, j)| {
+                    if ((bits >> u) ^ (bits >> v)) & 1 == 0 {
+                        j
+                    } else {
+                        -j
+                    }
+                })
+                .sum()
+        })
+        .collect()
+}
+
 struct Group {
     nodes: Vec<usize>,
     internal: Vec<(usize, usize, i32)>,
@@ -163,55 +229,12 @@ impl Group {
     /// Local blocks: each of two through eight spins, with no repeated node,
     /// connected by its nonzero bonds. Blocks may share nodes.
     fn build(graph: &WeightedGraph, groups: &[Vec<usize>]) -> Result<Vec<Self>, DimerError> {
-        for nodes in groups {
-            if !(2..=MAX_BLOCK_SPINS).contains(&nodes.len()) {
-                return invalid("weighted blocks must have two through eight spins");
-            }
-            for (position, &node) in nodes.iter().enumerate() {
-                if node >= graph.neighbors.len() || nodes[..position].contains(&node) {
-                    return invalid("invalid or repeated node in a block definition");
-                }
-            }
-        }
+        check_block_nodes(graph, groups)?;
         let mut result = Vec::with_capacity(groups.len());
         for nodes in groups {
-            let mut internal = Vec::new();
-            for (i, &u) in nodes.iter().enumerate() {
-                for &(v, j) in &graph.neighbors[u] {
-                    if let Some(k) = nodes.iter().position(|&node| node == v) {
-                        if i < k {
-                            internal.push((i, k, j));
-                        }
-                    }
-                }
-            }
-            let mut reached = vec![false; nodes.len()];
-            reached[0] = true;
-            for _ in 1..nodes.len() {
-                for &(u, v, j) in &internal {
-                    if j != 0 && (reached[u] || reached[v]) {
-                        reached[u] = true;
-                        reached[v] = true;
-                    }
-                }
-            }
-            if reached.iter().any(|&value| !value) {
-                return invalid("each block must be connected by its bonds");
-            }
-            let energies = (0..1usize << nodes.len())
-                .map(|bits| {
-                    internal
-                        .iter()
-                        .map(|&(u, v, j)| {
-                            if ((bits >> u) ^ (bits >> v)) & 1 == 0 {
-                                j
-                            } else {
-                                -j
-                            }
-                        })
-                        .sum()
-                })
-                .collect();
+            let internal = internal_bonds(graph, nodes);
+            check_connected(nodes.len(), &internal)?;
+            let energies = block_energies(nodes.len(), &internal);
             result.push(Self {
                 nodes: nodes.clone(),
                 internal,

@@ -340,23 +340,12 @@ impl Sampler for FlowLoopsSampler {
     }
 
     fn apply_config(&self, backend_toml: &str) {
-        let config: FlowLoopsConfig = if backend_toml.trim().is_empty() {
-            FlowLoopsConfig::default()
-        } else {
-            match toml::from_str(backend_toml) {
-                Ok(config) => config,
-                Err(_) => crate::reject_num_cpus(crate::NumCpusError::InvalidToml),
-            }
-        };
-        crate::warn_cpu_unknown_fields(config.unknown.keys());
-        match crate::check_num_cpus(config.num_cpus) {
-            Ok(Some(requested)) => crate::store_num_cpus(&self.num_cpus, requested),
-            Ok(None) => {}
-            Err(e) => {
-                tracing::error!(error = %e, "cpu num_cpus rejected");
-                crate::reject_num_cpus(e);
-            }
-        }
+        let config: FlowLoopsConfig = crate::cpu_config::parse_family_toml(
+            backend_toml,
+            &self.num_cpus,
+            |config: &FlowLoopsConfig| config.num_cpus,
+            |config| &config.unknown,
+        );
         match configured_budget(config.budget_s) {
             Ok(Some(budget)) => {
                 self.budget_bits

@@ -173,6 +173,74 @@ fn exact_milli(c: f64) -> Option<i32> {
     i32::try_from(milli).ok()
 }
 
+/// Twice the gcd of every milli coefficient, at least 1.
+fn grain_of(h: &[i32], weights: &[i32]) -> i64 {
+    let mut grain = 0;
+    for &c in h.iter().chain(weights) {
+        grain = gcd(grain, 2 * i64::from(c));
+    }
+    grain.max(1)
+}
+
+/// CSR row offsets for the kept edges, or `None` when a count overflows.
+fn check_row_offsets(graph: &IsingGraph, n: usize) -> Option<Vec<u32>> {
+    let mut start = vec![0u32; n + 1];
+    for &(u, v) in graph.edges.iter() {
+        if u < n && v < n && u != v {
+            start[u + 1] = start[u + 1].checked_add(1)?;
+            start[v + 1] = start[v + 1].checked_add(1)?;
+        }
+    }
+    for i in 0..n {
+        start[i + 1] = start[i + 1].checked_add(start[i])?;
+    }
+    Some(start)
+}
+
+/// Neighbor ids and scaled couplings per CSR slot, or `None` when a scaled
+/// coupling leaves `i32`.
+fn fill_rows(
+    graph: &IsingGraph,
+    n: usize,
+    start: &[u32],
+    weights: &[i32],
+    half: i64,
+) -> Option<(Vec<u32>, Vec<i32>)> {
+    let mut fill = start.to_vec();
+    let mut nbr = vec![0; start[n] as usize];
+    let mut j = vec![0; start[n] as usize];
+    for (k, &(u, v)) in graph.edges.iter().enumerate() {
+        if u >= n || v >= n || u == v {
+            continue;
+        }
+        let w = i32::try_from(i64::from(weights.get(k).copied().unwrap_or(0)) / half).ok()?;
+        for (src, dst) in [(u, v), (v, u)] {
+            let slot = fill[src] as usize;
+            nbr[slot] = dst as u32;
+            j[slot] = w;
+            fill[src] += 1;
+        }
+    }
+    Some((nbr, j))
+}
+
+/// Scale each bias by `half` and check its local-field bound, or `None` when
+/// a node can exceed `i32::MAX / 2`.
+fn check_field_bounds(h: &mut [i32], j: &[i32], start: &[u32], half: i64) -> Option<()> {
+    for i in 0..h.len() {
+        h[i] = i32::try_from(i64::from(h[i]) / half).ok()?;
+        let mut bound = i64::from(h[i]).abs();
+        for &w in &j[start[i] as usize..start[i + 1] as usize] {
+            bound = bound.checked_add(i64::from(w).abs())?;
+        }
+        // Bounds both the local field and each signed 2*J update.
+        if bound > i64::from(i32::MAX / 2) {
+            return None;
+        }
+    }
+    Some(())
+}
+
 impl Model {
     fn from_graph(graph: &IsingGraph) -> Option<Self> {
         let n = graph.h.len();
@@ -187,49 +255,12 @@ impl Model {
             .iter()
             .map(|&c| exact_milli(c))
             .collect::<Option<_>>()?;
-        let mut grain = 0;
-        for &c in h.iter().chain(&weights) {
-            grain = gcd(grain, 2 * i64::from(c));
-        }
-        grain = grain.max(1);
+        let grain = grain_of(&h, &weights);
         // An all-zero graph has grain 1 and no nonzero coefficient to divide.
         let half = (grain / 2).max(1);
-        let mut start = vec![0u32; n + 1];
-        for &(u, v) in graph.edges.iter() {
-            if u < n && v < n && u != v {
-                start[u + 1] = start[u + 1].checked_add(1)?;
-                start[v + 1] = start[v + 1].checked_add(1)?;
-            }
-        }
-        for i in 0..n {
-            start[i + 1] = start[i + 1].checked_add(start[i])?;
-        }
-        let mut fill = start.clone();
-        let mut nbr = vec![0; start[n] as usize];
-        let mut j = vec![0; start[n] as usize];
-        for (k, &(u, v)) in graph.edges.iter().enumerate() {
-            if u >= n || v >= n || u == v {
-                continue;
-            }
-            let w = i32::try_from(i64::from(weights.get(k).copied().unwrap_or(0)) / half).ok()?;
-            for (src, dst) in [(u, v), (v, u)] {
-                let slot = fill[src] as usize;
-                nbr[slot] = dst as u32;
-                j[slot] = w;
-                fill[src] += 1;
-            }
-        }
-        for i in 0..n {
-            h[i] = i32::try_from(i64::from(h[i]) / half).ok()?;
-            let mut bound = i64::from(h[i]).abs();
-            for &w in &j[start[i] as usize..start[i + 1] as usize] {
-                bound = bound.checked_add(i64::from(w).abs())?;
-            }
-            // Bounds both the local field and each signed 2*J update.
-            if bound > i64::from(i32::MAX / 2) {
-                return None;
-            }
-        }
+        let start = check_row_offsets(graph, n)?;
+        let (nbr, j) = fill_rows(graph, n, &start, &weights, half)?;
+        check_field_bounds(&mut h, &j, &start, half)?;
         Some(Self {
             n,
             start,
@@ -679,7 +710,8 @@ mod tests {
 
     #[tokio::test]
     async fn configured_knee_stream_matches_direct_sampling() {
-        use crate::{Algorithm, CpuSampler, Sampler, StreamJob, StreamOutcome};
+        use crate::{Algorithm, CpuSampler, Sampler};
+        use quip_solver_core::{StreamJob, StreamOutcome};
         let sampler = CpuSampler::new(Algorithm::Sa).with_sa_config(SaScheduleConfig::default());
         sampler.apply_config("schedule='knee'\nnum_cpus=2\nknee_b0=0.1\nknee_bk=0.4\nknee_b1=2.5\nknee_unit_milli=62");
         assert_eq!(sampler.stream_width(), crate::host_parallelism().min(2));

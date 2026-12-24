@@ -35,7 +35,7 @@ use quip_solver_core::{
 use super::dipolar_search::{DipolarError, Evidence, Problem, RunOutcome, Work};
 use crate::postprocess::sampler::{into_result, Failure};
 use crate::sampler_core::sample_generic_sa;
-use crate::{check_sample_size, run_job_pump, NumCpusError, StreamKernelError};
+use crate::{check_sample_size, run_job_pump, StreamKernelError};
 
 /// The stable id of this binary (FAM-60).
 pub const DIPOLAR_SOLVER_ID: &str = "quip-cpu-dipolar/1";
@@ -330,23 +330,12 @@ impl Sampler for DipolarSampler {
     }
 
     fn apply_config(&self, backend_toml: &str) {
-        let config: DipolarToml = if backend_toml.trim().is_empty() {
-            DipolarToml::default()
-        } else {
-            match toml::from_str(backend_toml) {
-                Ok(config) => config,
-                Err(_) => crate::reject_num_cpus(NumCpusError::InvalidToml),
-            }
-        };
-        crate::warn_cpu_unknown_fields(config.unknown.keys());
-        match crate::check_num_cpus(config.num_cpus) {
-            Ok(Some(requested)) => crate::store_num_cpus(&self.num_cpus, requested),
-            Ok(None) => {}
-            Err(e) => {
-                tracing::error!(error = %e, "cpu num_cpus rejected");
-                crate::reject_num_cpus(e);
-            }
-        }
+        let config: DipolarToml = crate::cpu_config::parse_family_toml(
+            backend_toml,
+            &self.num_cpus,
+            |config: &DipolarToml| config.num_cpus,
+            |config| &config.unknown,
+        );
         let mode = mode_of(&config);
         match &mode {
             Ok(mode) => tracing::info!(?mode, "dipolar search configured"),
