@@ -19,6 +19,20 @@ pub(crate) enum StreamKernelError {
     Reject(SampleError),
 }
 
+impl StreamKernelError {
+    pub(crate) fn declined(detail: impl Into<String>) -> Self {
+        Self::Reject(SampleError::Declined(detail.into()))
+    }
+
+    pub(crate) fn into_sample_error(self) -> SampleError {
+        match self {
+            Self::Reject(error) => error,
+            // Synchronous callers pass no cancel token, so `Cancelled` is unreachable there.
+            Self::Cancelled => SampleError::Declined("cancelled".to_owned()),
+        }
+    }
+}
+
 /// Shared streaming pump for every CPU sampler.
 ///
 /// Runs `width` worker threads over an MPMC hand-off: this thread pulls from
@@ -38,7 +52,7 @@ pub(crate) fn run_stream_pump<K, F>(
     kernel: K,
     jobs: tokio::sync::mpsc::Receiver<StreamJob>,
     out: tokio::sync::mpsc::Sender<StreamResult>,
-    cancel: CancelToken,
+    cancel: &CancelToken,
 ) where
     F: FnOnce() -> usize,
     K: Fn(
@@ -93,7 +107,7 @@ pub(crate) fn run_job_pump<J, K, F>(
     kernel: K,
     mut jobs: tokio::sync::mpsc::Receiver<J>,
     out: tokio::sync::mpsc::Sender<StreamResult>,
-    cancel: CancelToken,
+    cancel: &CancelToken,
 ) where
     J: PumpJob,
     F: FnOnce() -> usize,
@@ -253,7 +267,7 @@ mod tests {
                 |g, p, _, _| Ok(sample_ising(g, p, Algorithm::Sa)),
                 job_rx,
                 out_tx,
-                cancel,
+                &cancel,
             );
         });
 
@@ -298,7 +312,7 @@ mod tests {
                 |_, _, _, _| Err(StreamKernelError::Reject(SampleError::Capacity)),
                 job_rx,
                 out_tx,
-                CancelToken::default(),
+                &CancelToken::default(),
             );
         });
 
@@ -350,7 +364,7 @@ mod tests {
                 },
                 job_rx,
                 out_tx,
-                CancelToken::default(),
+                &CancelToken::default(),
             );
         });
 

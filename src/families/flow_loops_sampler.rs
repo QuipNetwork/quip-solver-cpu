@@ -93,19 +93,23 @@ fn configured_budget(value: Option<f64>) -> Result<Option<Duration>, String> {
     }
 }
 
-/// Refuse a bad `budget_s` at handshake. A typo must not run the wrong
-/// allowance, because the allowance is what makes the B arm comparable.
-#[expect(
-    clippy::exit,
-    clippy::print_stderr,
-    reason = "a bad budget_s is an operator typo; refuse to start rather than run another allowance"
-)]
-fn reject_config(why: &str) -> ! {
-    eprintln!("configuration error: {why}");
-    std::process::exit(64);
-}
-
 /// The constrained loop search.
+///
+/// # Examples
+///
+/// ```
+/// use quip_solver_cpu::{FlowLoopsSampler, IsingGraph, SampleParams};
+/// use quip_solver_core::{SampleError, Sampler};
+///
+/// # fn main() -> Result<(), SampleError> {
+/// let sampler = FlowLoopsSampler::new();
+/// let graph = IsingGraph::new(vec![0.0, 0.0], vec![-1.0], vec![(0, 1)]);
+/// let params = SampleParams { num_reads: 2, num_sweeps: 16, seed: 1, ..Default::default() };
+/// let results = sampler.sample(&graph, &params)?;
+/// assert_eq!(results.len(), 2);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct FlowLoopsSampler {
     /// 0 means use host parallelism.
@@ -141,20 +145,10 @@ fn budget_of(bits: &AtomicU64) -> Duration {
     Duration::from_secs_f64(f64::from_bits(bits.load(Ordering::Relaxed)))
 }
 
-/// Why a job has no result.
-enum Failure {
-    /// The job is declined with this detail.
-    Declined(String),
-    /// The cancel token fired.
-    Cancelled,
-}
-
-impl Failure {
-    fn declined(detail: impl Into<String>) -> Self {
-        let detail = detail.into();
-        tracing::warn!(detail, "flow-loops declines the job");
-        Self::Declined(detail)
-    }
+fn declined(detail: impl Into<String>) -> StreamKernelError {
+    let detail = detail.into();
+    tracing::warn!(detail, "flow-loops declines the job");
+    StreamKernelError::declined(detail)
 }
 
 /// The start states of a job in link order: the supplied states, or
@@ -164,15 +158,14 @@ fn job_starts(
     params: &SampleParams,
     warm: Option<&[Vec<i8>]>,
     cancelled: &mut dyn FnMut() -> bool,
-) -> Result<Vec<Vec<i8>>, Failure> {
+) -> Result<Vec<Vec<i8>>, StreamKernelError> {
     if let Some(states) = warm {
         return states
             .iter()
             .enumerate()
             .map(|(k, s)| {
-                task.link_spins(s).ok_or_else(|| {
-                    Failure::declined(format!("initial state {k} does not fit the instance"))
-                })
+                task.link_spins(s)
+                    .ok_or_else(|| declined(format!("initial state {k} does not fit the instance")))
             })
             .collect();
     }
@@ -180,9 +173,14 @@ fn job_starts(
         Ok(Outcome::Optimal(orientation)) => {
             Ok(vec![orientation.link_spins; params.num_reads.max(1)])
         }
-        Ok(Outcome::Infeasible(why)) => Err(Failure::declined(format!("infeasible labels: {why}"))),
-        Err(FlowError::Cancelled) => Err(Failure::Cancelled),
-        Err(other) => Err(Failure::declined(other.to_string())),
+        Ok(Outcome::Infeasible(why)) => Err(declined(format!("infeasible labels: {why}"))),
+        Err(FlowError::Cancelled) => Err(StreamKernelError::Cancelled),
+        Err(
+            other @ (FlowError::Overflow
+            | FlowError::NodeOutOfRange
+            | FlowError::Unbalanced
+            | FlowError::Certificate(_)),
+        ) => Err(declined(other.to_string())),
     }
 }
 
@@ -195,17 +193,16 @@ fn job_reads(
     family: Option<&FamilyContext>,
     cancel: Option<(&CancelToken, Option<u64>)>,
     budget: Duration,
-) -> Result<Vec<SamplerResult>, Failure> {
+) -> Result<Vec<SamplerResult>, StreamKernelError> {
     let started = Instant::now();
     let Some(family) = family.filter(|f| Mode::of(f.contract()).is_some()) else {
-        return sample_generic_sa(graph, params, cancel).map_err(|_| Failure::Cancelled);
+        return sample_generic_sa(graph, params, cancel).map_err(|_| StreamKernelError::Cancelled);
     };
     if family.instance().node_ids().len() != graph.h.len() {
-        return Err(Failure::declined("the instance does not fit the job graph"));
+        return Err(declined("the instance does not fit the job graph"));
     }
     // The metadata is checked before any state is read.
-    let (mode, task) =
-        LinkTask::from_family(family).map_err(|e| Failure::declined(e.to_string()))?;
+    let (mode, task) = LinkTask::from_family(family).map_err(|e| declined(e.to_string()))?;
     let mut cancelled = || cancel.is_some_and(|(token, mark)| token.is_cancelled(mark));
     let starts = job_starts(&task, params, warm, &mut cancelled)?;
     let kernel = LoopKernel::new(&task);
@@ -218,14 +215,16 @@ fn job_reads(
         None,
     )
     .map_err(|e| match e {
-        LoopError::Cancelled => Failure::Cancelled,
-        other => Failure::declined(other.to_string()),
+        LoopError::Cancelled => StreamKernelError::Cancelled,
+        other @ (LoopError::Empty | LoopError::Start { .. } | LoopError::Rescore(_)) => {
+            declined(other.to_string())
+        }
     })?;
     let mut reads = Vec::with_capacity(outcome.states.len());
     for link_spins in &outcome.states {
         let spins = task
             .node_spins(link_spins)
-            .ok_or_else(|| Failure::declined("a result does not fit the instance"))?;
+            .ok_or_else(|| declined("a result does not fit the instance"))?;
         reads.push(SamplerResult {
             energy_milli: energy_milli(&spins, &graph.h, &graph.j, &graph.edges),
             spins,
@@ -263,16 +262,6 @@ fn log_job(mode: Mode, report: &LoopReport, warm: bool, reads: &[SamplerResult])
     );
 }
 
-fn into_result(
-    reads: Result<Vec<SamplerResult>, Failure>,
-) -> Result<Vec<SamplerResult>, SampleError> {
-    reads.map_err(|failure| match failure {
-        Failure::Declined(detail) => SampleError::Declined(detail),
-        // Without a token the search never reports a cancel.
-        Failure::Cancelled => SampleError::Declined("cancelled".to_owned()),
-    })
-}
-
 impl Sampler for FlowLoopsSampler {
     /// A plain model has no link structure, so it is annealed.
     fn sample(
@@ -281,7 +270,8 @@ impl Sampler for FlowLoopsSampler {
         params: &SampleParams,
     ) -> Result<Vec<SamplerResult>, SampleError> {
         check_sample_size(graph.h.len(), graph.edges.len())?;
-        into_result(job_reads(graph, params, None, None, None, self.budget()))
+        job_reads(graph, params, None, None, None, self.budget())
+            .map_err(StreamKernelError::into_sample_error)
     }
 
     fn accepts_warm_start() -> bool {
@@ -297,7 +287,8 @@ impl Sampler for FlowLoopsSampler {
         _warm: &WarmStart,
     ) -> Result<Vec<SamplerResult>, SampleError> {
         check_sample_size(graph.h.len(), graph.edges.len())?;
-        into_result(job_reads(graph, params, None, None, None, self.budget()))
+        job_reads(graph, params, None, None, None, self.budget())
+            .map_err(StreamKernelError::into_sample_error)
     }
 
     fn accepts_family_metadata() -> bool {
@@ -313,14 +304,8 @@ impl Sampler for FlowLoopsSampler {
     ) -> Result<Vec<SamplerResult>, SampleError> {
         check_sample_size(graph.h.len(), graph.edges.len())?;
         let starts = warm.map(|w| w.spins.as_slice());
-        into_result(job_reads(
-            graph,
-            params,
-            starts,
-            Some(family),
-            None,
-            self.budget(),
-        ))
+        job_reads(graph, params, starts, Some(family), None, self.budget())
+            .map_err(StreamKernelError::into_sample_error)
     }
 
     fn declaration() -> Declaration {
@@ -336,7 +321,7 @@ impl Sampler for FlowLoopsSampler {
     }
 
     fn declared_stream_width() -> u32 {
-        u32::try_from(crate::host_parallelism()).unwrap_or(u32::MAX)
+        crate::default_declared_stream_width()
     }
 
     fn apply_config(&self, backend_toml: &str) {
@@ -358,7 +343,7 @@ impl Sampler for FlowLoopsSampler {
             Ok(None) => {}
             Err(why) => {
                 tracing::error!(%why, "flow-loops budget_s rejected");
-                reject_config(&why);
+                crate::cpu_config::reject_config(&why);
             }
         }
     }
@@ -390,16 +375,10 @@ impl Sampler for FlowLoopsSampler {
                     guard,
                     budget_of(&budget_bits),
                 )
-                .map_err(|failure| match failure {
-                    Failure::Declined(detail) => {
-                        StreamKernelError::Reject(SampleError::Declined(detail))
-                    }
-                    Failure::Cancelled => StreamKernelError::Cancelled,
-                })
             },
             jobs,
             out,
-            cancel,
+            &cancel,
         );
     }
 }

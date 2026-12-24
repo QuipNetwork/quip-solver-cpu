@@ -58,6 +58,22 @@ const TWISTED_DIMER: &[FamilyClaim] = &[FamilyClaim {
 }];
 
 /// Exact greedy descent from supplied states.
+///
+/// # Examples
+///
+/// ```
+/// use quip_solver_cpu::{GreedySampler, IsingGraph, SampleParams};
+/// use quip_solver_core::{SampleError, Sampler};
+///
+/// # fn main() -> Result<(), SampleError> {
+/// let sampler = GreedySampler::new();
+/// let graph = IsingGraph::new(vec![0.0, 0.0], vec![-1.0], vec![(0, 1)]);
+/// let params = SampleParams { num_reads: 2, seed: 1, ..Default::default() };
+/// let results = sampler.sample(&graph, &params)?;
+/// assert_eq!(results.len(), 2);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Default)]
 pub struct GreedySampler {
     /// 0 means use host parallelism.
@@ -93,7 +109,10 @@ pub(super) fn job_ising(graph: &IsingGraph) -> Result<Ising, SampleError> {
     let (edges, j): (Vec<_>, Vec<_>) = merged.into_iter().unzip();
     Ising::new(&h, &edges, &j).map_err(|e| match e {
         ModelError::Overflow => SampleError::Capacity,
-        other => SampleError::Declined(other.to_string()),
+        other @ (ModelError::Lengths
+        | ModelError::Node { .. }
+        | ModelError::SelfLoop { .. }
+        | ModelError::DuplicateEdge { .. }) => SampleError::Declined(other.to_string()),
     })
 }
 
@@ -127,12 +146,6 @@ pub(super) fn instance_structure(graph: &IsingGraph, instance: &Instance) -> Opt
     Some(Structure { tiles, pairs })
 }
 
-/// Why a job produced no reads.
-pub(crate) enum Failure {
-    Rejected(SampleError),
-    Cancelled,
-}
-
 /// Descend every start state of one job.
 pub(crate) fn greedy_reads(
     graph: &IsingGraph,
@@ -140,11 +153,10 @@ pub(crate) fn greedy_reads(
     starts: Option<&[Vec<i8>]>,
     structure: &Structure,
     cancel: Option<(&CancelToken, Option<u64>)>,
-) -> Result<Vec<SamplerResult>, Failure> {
+) -> Result<Vec<SamplerResult>, StreamKernelError> {
     let started = Instant::now();
-    let declined =
-        |e: &dyn std::fmt::Display| Failure::Rejected(SampleError::Declined(e.to_string()));
-    let ising = job_ising(graph).map_err(Failure::Rejected)?;
+    let declined = |e: &dyn std::fmt::Display| StreamKernelError::declined(e.to_string());
+    let ising = job_ising(graph).map_err(StreamKernelError::Reject)?;
     let sources = MoveSources {
         tiles: &structure.tiles,
         pairs: &structure.pairs,
@@ -171,8 +183,10 @@ pub(crate) fn greedy_reads(
         greedy.check(&spins).map_err(|e| declined(&e))?;
         before.push(energy(&spins));
         applied += greedy.descend(&mut spins, cancel).map_err(|e| match e {
-            DescentError::Cancelled => Failure::Cancelled,
-            other => declined(&other),
+            DescentError::Cancelled => StreamKernelError::Cancelled,
+            other @ (DescentError::Length | DescentError::Value { .. } | DescentError::Empty) => {
+                declined(&other)
+            }
         })?;
         let energy_milli = energy(&spins);
         reads.push(SamplerResult {
@@ -227,17 +241,6 @@ fn log_job(
     );
 }
 
-pub(crate) fn into_result(
-    reads: Result<Vec<SamplerResult>, Failure>,
-) -> Result<Vec<SamplerResult>, SampleError> {
-    match reads {
-        Ok(reads) => Ok(reads),
-        Err(Failure::Rejected(error)) => Err(error),
-        // Without a token the descent never reports a cancel.
-        Err(Failure::Cancelled) => Err(SampleError::Declined("cancelled".to_owned())),
-    }
-}
-
 impl Sampler for GreedySampler {
     fn sample(
         &self,
@@ -245,13 +248,8 @@ impl Sampler for GreedySampler {
         params: &SampleParams,
     ) -> Result<Vec<SamplerResult>, SampleError> {
         check_sample_size(graph.h.len(), graph.edges.len())?;
-        into_result(greedy_reads(
-            graph,
-            params,
-            None,
-            &Structure::default(),
-            None,
-        ))
+        greedy_reads(graph, params, None, &Structure::default(), None)
+            .map_err(StreamKernelError::into_sample_error)
     }
 
     fn accepts_warm_start() -> bool {
@@ -265,13 +263,14 @@ impl Sampler for GreedySampler {
         warm: &WarmStart,
     ) -> Result<Vec<SamplerResult>, SampleError> {
         check_sample_size(graph.h.len(), graph.edges.len())?;
-        into_result(greedy_reads(
+        greedy_reads(
             graph,
             params,
             Some(&warm.spins),
             &Structure::default(),
             None,
-        ))
+        )
+        .map_err(StreamKernelError::into_sample_error)
     }
 
     fn accepts_family_metadata() -> bool {
@@ -286,13 +285,14 @@ impl Sampler for GreedySampler {
         family: &FamilyContext,
     ) -> Result<Vec<SamplerResult>, SampleError> {
         check_sample_size(graph.h.len(), graph.edges.len())?;
-        into_result(greedy_reads(
+        greedy_reads(
             graph,
             params,
             warm.map(|w| w.spins.as_slice()),
             &job_structure(graph, Some(family)),
             None,
-        ))
+        )
+        .map_err(StreamKernelError::into_sample_error)
     }
 
     fn declaration() -> Declaration {
@@ -308,14 +308,11 @@ impl Sampler for GreedySampler {
     }
 
     fn declared_stream_width() -> u32 {
-        u32::try_from(crate::host_parallelism()).unwrap_or(u32::MAX)
+        crate::default_declared_stream_width()
     }
 
     fn apply_config(&self, backend_toml: &str) {
-        if let Err(e) = crate::apply_num_cpus(&self.num_cpus, backend_toml) {
-            tracing::error!(error = %e, "cpu num_cpus rejected");
-            crate::reject_num_cpus(e);
-        }
+        crate::apply_num_cpus_or_reject(&self.num_cpus, backend_toml);
     }
 
     /// Every job comes through here, because the sampler accepts warm starts
@@ -335,24 +332,20 @@ impl Sampler for GreedySampler {
                 let guard = Some((token, job.job.watermark));
                 let structure = job_structure(graph, job.family.as_ref());
                 let starts = job.warm_start.as_ref().map(|w| w.spins.as_slice());
-                greedy_reads(graph, params, starts, &structure, guard).map_err(|failure| {
-                    match failure {
-                        Failure::Rejected(error) => StreamKernelError::Reject(error),
-                        Failure::Cancelled => StreamKernelError::Cancelled,
-                    }
-                })
+                greedy_reads(graph, params, starts, &structure, guard)
             },
             jobs,
             out,
-            cancel,
+            &cancel,
         );
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{greedy_reads, instance_structure, job_ising, Failure, GreedySampler, Structure};
+    use super::{greedy_reads, instance_structure, job_ising, GreedySampler, Structure};
     use crate::postprocess::greedy::{natural_moves, Greedy, MoveSources};
+    use crate::StreamKernelError;
     use quip_solver_conformance::families::{export_instances, reference_revision};
     use quip_solver_core::ising_generators::family::BaseTopology;
     use quip_solver_core::ising_generators::ice::TWISTED_DIMER_V1;
@@ -443,7 +436,7 @@ mod tests {
         let graph = IsingGraph::new(vec![1.0e16, 0.0], vec![0.0], vec![(0, 1)]);
         assert!(matches!(
             greedy_reads(&graph, &params(1, 0), None, &Structure::default(), None),
-            Err(Failure::Rejected(SampleError::Capacity))
+            Err(StreamKernelError::Reject(SampleError::Capacity))
         ));
     }
 
@@ -460,7 +453,7 @@ mod tests {
                     &Structure::default(),
                     None
                 ),
-                Err(Failure::Rejected(SampleError::Declined(_)))
+                Err(StreamKernelError::Reject(SampleError::Declined(_)))
             ));
         }
     }

@@ -100,7 +100,12 @@ struct CpuBackendConfig {
 /// divides it by the default worker count (see
 /// [`Sampler::declared_stream_width`](quip_solver_core::Sampler::declared_stream_width)).
 pub(crate) fn host_parallelism() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get())
+    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+}
+
+/// Default `Sampler::declared_stream_width` for one-model-per-core CPU samplers.
+pub(crate) fn default_declared_stream_width() -> u32 {
+    u32::try_from(host_parallelism()).unwrap_or(u32::MAX)
 }
 
 /// Cap a requested core budget at the host parallelism. Never returns 0.
@@ -172,15 +177,23 @@ pub(crate) fn apply_num_cpus(cell: &AtomicUsize, backend_toml: &str) -> Result<(
     Ok(())
 }
 
-/// Refuse a bad `num_cpus` at handshake. A typo must not look like it worked.
+/// Apply `num_cpus` from `backend_toml` into `cell`, or log and exit 64 on rejection.
+pub(crate) fn apply_num_cpus_or_reject(cell: &AtomicUsize, backend_toml: &str) {
+    if let Err(e) = apply_num_cpus(cell, backend_toml) {
+        tracing::error!(error = %e, "cpu num_cpus rejected");
+        reject_config(e);
+    }
+}
+
+/// Refuse bad configuration at handshake. A typo must not look like it worked.
 #[expect(
     clippy::exit,
     clippy::print_stderr,
-    reason = "a zero or negative num_cpus is an operator typo; refuse to start \
+    reason = "an invalid backend_toml setting is an operator typo; refuse to start \
               rather than silently fall back"
 )]
-pub(crate) fn reject_num_cpus(e: NumCpusError) -> ! {
-    eprintln!("configuration error: {e}");
+pub(crate) fn reject_config(error: impl std::fmt::Display) -> ! {
+    eprintln!("configuration error: {error}");
     std::process::exit(64);
 }
 
@@ -200,7 +213,7 @@ pub(crate) fn parse_family_toml<T: DeserializeOwned + Default>(
     } else {
         match toml::from_str(backend_toml) {
             Ok(config) => config,
-            Err(_) => reject_num_cpus(NumCpusError::InvalidToml),
+            Err(_) => reject_config(NumCpusError::InvalidToml),
         }
     };
     warn_cpu_unknown_fields(unknown(&config).keys());
@@ -209,7 +222,7 @@ pub(crate) fn parse_family_toml<T: DeserializeOwned + Default>(
         Ok(None) => {}
         Err(e) => {
             tracing::error!(error = %e, "cpu num_cpus rejected");
-            reject_num_cpus(e);
+            reject_config(e);
         }
     }
     config
@@ -270,5 +283,38 @@ mod tests {
              at the logged problem; that misses a 6-minute cancelled round \
              once 16 workers share the machine"
         );
+    }
+
+    mod prop {
+        use super::*;
+        use proptest::prelude::*;
+        use proptest::test_runner::FileFailurePersistence;
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn parse_num_cpus_never_panics_on_arbitrary_input(s in ".*") {
+                let _ = parse_num_cpus(&s);
+            }
+
+            #[test]
+            fn parse_num_cpus_round_trips_positive_integers(n in 1_i64..=10_000_000) {
+                let toml = format!("num_cpus = {n}");
+                prop_assert_eq!(parse_num_cpus(&toml), Ok(Some(usize::try_from(n).unwrap())));
+            }
+
+            #[test]
+            fn parse_num_cpus_rejects_all_non_positive_integers(n in -10_000_000_i64..=0) {
+                let toml = format!("num_cpus = {n}");
+                prop_assert_eq!(
+                    parse_num_cpus(&toml),
+                    Err(NumCpusError::NonPositive { requested: n })
+                );
+            }
+        }
     }
 }

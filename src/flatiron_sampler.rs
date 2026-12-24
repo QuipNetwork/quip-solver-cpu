@@ -74,14 +74,14 @@ impl Sampler for FlatironSampler {
 
     /// One model per core, matching the other CPU backends.
     fn stream_width(&self) -> usize {
-        std::thread::available_parallelism().map_or(1, |n| n.get())
+        crate::host_parallelism()
     }
 
     /// Host parallelism, exactly what [`Self::stream_width`] reports: no
     /// device, no config knob, so the declared and live answers never
     /// disagree.
     fn declared_stream_width() -> u32 {
-        u32::try_from(crate::host_parallelism()).unwrap_or(u32::MAX)
+        crate::default_declared_stream_width()
     }
 
     fn sample_stream(
@@ -96,7 +96,7 @@ impl Sampler for FlatironSampler {
             move |graph, params, _, _| Ok(sample_ising_flatiron(graph, params, &cfg)),
             jobs,
             out,
-            cancel,
+            &cancel,
         );
     }
 }

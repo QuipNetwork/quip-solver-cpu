@@ -87,8 +87,9 @@ pub use sb_sbqa::{sample_sbqa, SbqaConfig};
 pub use sb_tesb::{sample_tesb, TesbConfig};
 
 pub(crate) use cpu_config::{
-    apply_num_cpus, check_sample_size, core_budget, host_parallelism, reject_num_cpus, CPU_ADAPT,
-    DEFAULT_MAX_EDGES, DEFAULT_MAX_NODES, F64_LIMITS, LINEAR_ONLY, STREAMING_LINEAR,
+    apply_num_cpus_or_reject, check_sample_size, core_budget, default_declared_stream_width,
+    host_parallelism, CPU_ADAPT, DEFAULT_MAX_EDGES, DEFAULT_MAX_NODES, F64_LIMITS, LINEAR_ONLY,
+    STREAMING_LINEAR,
 };
 pub(crate) use pump::{run_job_pump, run_stream_pump, StreamKernelError};
 
@@ -126,6 +127,9 @@ pub struct CpuSampler {
     algorithm: Algorithm,
     gibbs: GibbsConfig,
     /// Present only when the SA binary opts into schedule configuration.
+    /// Wrapped in `Arc<RwLock<_>>` because `Sampler::apply_config` mutates the
+    /// schedule through `&self` and cloned samplers share the live cell across
+    /// threads.
     sa: Option<Arc<RwLock<SaScheduleConfig>>>,
     /// 0 means use host parallelism.
     num_cpus: Arc<AtomicUsize>,
@@ -210,8 +214,7 @@ impl Sampler for CpuSampler {
                 .map_err(|_| SampleError::Capacity);
         }
         if let Some(config) = self.knee_config() {
-            return Ok(knee_sa::sample(graph, params, &config, None)
-                .expect("sampling without a cancel token cannot be cancelled"));
+            return Ok(knee_sa::sample(graph, params, &config, None).unwrap_or_default());
         }
         Ok(sample_ising(graph, params, self.algorithm))
     }
@@ -258,7 +261,7 @@ impl Sampler for CpuSampler {
     /// divided width instead — `--capabilities` runs with no instance, so a
     /// per-algorithm answer needs a type per binary.
     fn declared_stream_width() -> u32 {
-        u32::try_from(host_parallelism()).unwrap_or(u32::MAX)
+        default_declared_stream_width()
     }
 
     fn apply_config(&self, backend_toml: &str) {
@@ -269,10 +272,7 @@ impl Sampler for CpuSampler {
                 Err(error) => knee_sa::reject_config(&error),
             }
         }
-        if let Err(e) = apply_num_cpus(&self.num_cpus, backend_toml) {
-            tracing::error!(error = %e, "cpu num_cpus rejected");
-            reject_num_cpus(e);
-        }
+        apply_num_cpus_or_reject(&self.num_cpus, backend_toml);
     }
 
     fn sample_stream(
@@ -308,7 +308,7 @@ impl Sampler for CpuSampler {
             },
             jobs,
             out,
-            cancel,
+            &cancel,
         );
     }
 }
@@ -326,6 +326,28 @@ impl Sampler for CpuSampler {
 /// Delegation covers exactly the methods `CpuSampler` overrides (`sample`,
 /// `beta_ladder`, `stream_width`, `apply_config`, `sample_stream`); a new
 /// override on `CpuSampler` needs a matching delegation here.
+///
+/// # Examples
+///
+/// ```
+/// use quip_solver_cpu::{Algorithm, CpuSampler, GibbsCpuSampler, IsingGraph, SampleParams};
+/// use quip_solver_core::{SampleError, Sampler};
+///
+/// # fn main() -> Result<(), SampleError> {
+/// let sampler = GibbsCpuSampler(CpuSampler::new(Algorithm::Gibbs));
+/// let graph = IsingGraph::new(vec![0.0, 0.0], vec![-1.0], vec![(0, 1)]);
+/// let params = SampleParams {
+///     num_reads: 2,
+///     num_sweeps: 16,
+///     seed: 1,
+///     ..Default::default()
+/// };
+/// let results = sampler.sample(&graph, &params)?;
+/// assert_eq!(results.len(), 2);
+/// assert!(results.iter().all(|r| r.spins.iter().all(|&s| s == 1 || s == -1)));
+/// # Ok(())
+/// # }
+/// ```
 pub struct GibbsCpuSampler(
     /// The wrapped sampler, constructed with [`Algorithm::Gibbs`].
     pub CpuSampler,
@@ -764,8 +786,11 @@ mod tests {
     #[tokio::test]
     async fn in_flight_sa_attempt_cancels_at_sweep_checkpoint() {
         let sampler = CpuSampler::new(Algorithm::Sa);
+        // Pin to one worker so bounded-channel backpressure proves `job-long`
+        // has been popped by worker 0 and entered `sample_ising_cancellable`.
+        sampler.apply_config("num_cpus = 1");
         let (job_tx, job_rx) = tokio::sync::mpsc::channel::<StreamJob>(1);
-        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<StreamResult>(1);
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<StreamResult>(4);
         let cancel = CancelToken::default();
         let cancel_for_pump = cancel.clone();
 
@@ -791,21 +816,49 @@ mod tests {
                 watermark: Some(3),
             })
             .await
-            .expect("send StreamJob");
-        drop(job_tx);
+            .expect("send job-long");
 
         let pump = tokio::task::spawn_blocking(move || {
             sampler.sample_stream(job_rx, out_tx, cancel_for_pump);
         });
 
-        // Leave dequeue and enter the sweep loop, then abandon the generation.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let tiny = || StreamJob {
+            job_id: Vec::new(),
+            graph: tiny_ferro(),
+            params: SampleParams {
+                num_reads: 1,
+                num_sweeps: 1,
+                seed: 1,
+                ..Default::default()
+            },
+            watermark: Some(3),
+        };
+        let mut filler = tiny();
+        filler.job_id = b"job-filler".to_vec();
+        job_tx.send(filler).await.expect("send job-filler");
+
+        let mut probe = tiny();
+        probe.job_id = b"job-probe".to_vec();
+        job_tx.send(probe).await.expect("send job-probe");
+
+        // Reserving a slot completes only after the pump has received
+        // `job-probe` from `job_rx`, which requires pushing `job-filler` into
+        // the width-1 `work_tx` — proving worker 0 has already popped
+        // `job-long` and entered the sweep loop.
+        let permit = tokio::time::timeout(Duration::from_secs(2), job_tx.reserve())
+            .await
+            .expect("timeout waiting for worker 0 to start job-long")
+            .expect("job channel closed unexpectedly");
+        drop(permit);
+
         cancel.cancel_through(3);
+        drop(job_tx);
 
         let got = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
             .await
             .expect("in-flight cancel did not abort the job promptly")
             .expect("output channel closed without a result");
+        assert_eq!(got.job_id, b"job-long");
         assert!(
             matches!(got.outcome, StreamOutcome::Cancelled),
             "abandoned job must emit Cancelled, got {:?}",

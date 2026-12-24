@@ -33,7 +33,6 @@ use quip_solver_core::{
 };
 
 use super::dipolar_search::{DipolarError, Evidence, Problem, RunOutcome, Work};
-use crate::postprocess::sampler::{into_result, Failure};
 use crate::sampler_core::sample_generic_sa;
 use crate::{check_sample_size, run_job_pump, StreamKernelError};
 
@@ -102,12 +101,30 @@ fn mode_of(config: &DipolarToml) -> Result<Mode, String> {
 }
 
 /// The D-static search.
+///
+/// # Examples
+///
+/// ```
+/// use quip_solver_cpu::{DipolarSampler, IsingGraph, SampleParams};
+/// use quip_solver_core::{SampleError, Sampler};
+///
+/// # fn main() -> Result<(), SampleError> {
+/// let sampler = DipolarSampler::new();
+/// let graph = IsingGraph::new(vec![0.0, 0.0], vec![-1.0], vec![(0, 1)]);
+/// let params = SampleParams { num_reads: 2, num_sweeps: 16, seed: 1, ..Default::default() };
+/// let results = sampler.sample(&graph, &params)?;
+/// assert_eq!(results.len(), 2);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct DipolarSampler {
     /// 0 means use host parallelism.
     num_cpus: Arc<AtomicUsize>,
     /// The settings, or why `backend_toml` set none. A refused setting
-    /// declines every family job with its reason.
+    /// declines every family job with its reason. Wrapped in `Arc<RwLock<_>>`
+    /// because `Sampler::apply_config` updates settings through `&self` and
+    /// `'static` stream worker closures share the live cell across threads.
     mode: Arc<RwLock<Result<Mode, String>>>,
 }
 
@@ -153,7 +170,7 @@ fn job_reads(
     family: Option<&FamilyContext>,
     mode: &Result<Mode, String>,
     cancel: Option<(&CancelToken, Option<u64>)>,
-) -> Result<Vec<SamplerResult>, Failure> {
+) -> Result<Vec<SamplerResult>, StreamKernelError> {
     match family.filter(|f| is_defects(f)) {
         Some(f) => dipolar_reads(
             graph,
@@ -164,7 +181,7 @@ fn job_reads(
             mode,
             cancel,
         ),
-        None => sample_generic_sa(graph, params, cancel).map_err(|_| Failure::Cancelled),
+        None => sample_generic_sa(graph, params, cancel).map_err(|_| StreamKernelError::Cancelled),
     }
 }
 
@@ -177,10 +194,10 @@ fn dipolar_reads(
     instance: &Instance,
     mode: &Result<Mode, String>,
     cancel: Option<(&CancelToken, Option<u64>)>,
-) -> Result<Vec<SamplerResult>, Failure> {
+) -> Result<Vec<SamplerResult>, StreamKernelError> {
     let decline = |detail: String| {
         tracing::warn!(detail, "quip-cpu-dipolar declines the job");
-        Failure::Rejected(SampleError::Declined(detail))
+        StreamKernelError::declined(detail)
     };
     let mode = mode.as_ref().map_err(|why| decline(why.clone()))?;
     if instance.node_ids().len() != graph.h.len() || instance.edges().len() != graph.edges.len() {
@@ -202,10 +219,20 @@ fn dipolar_reads(
     let outcome = problem
         .run(starts, params.num_reads, work, params.seed, cancel)
         .map_err(|e| match e {
-            DipolarError::Cancelled => Failure::Cancelled,
-            other => decline(other.to_string()),
+            DipolarError::Cancelled => StreamKernelError::Cancelled,
+            other @ (DipolarError::Params
+            | DipolarError::Metadata(_)
+            | DipolarError::UntestedSide(_)
+            | DipolarError::Request(_)
+            | DipolarError::Uncalibrated
+            | DipolarError::CalibrationMismatch
+            | DipolarError::Coefficients
+            | DipolarError::Spins
+            | DipolarError::Overflow
+            | DipolarError::Move(_)
+            | DipolarError::Infeasible(_)
+            | DipolarError::ScoreMismatch { .. }) => decline(other.to_string()),
         })?;
-    let mut reads = Vec::with_capacity(outcome.reads.len());
     for read in &outcome.reads {
         let canonical = energy_milli(&read.spins, &graph.h, &graph.j, &graph.edges);
         if canonical != read.energy {
@@ -214,12 +241,16 @@ fn dipolar_reads(
                 read.energy
             )));
         }
-        reads.push(SamplerResult {
-            spins: read.spins.clone(),
-            energy_milli: canonical,
-        });
     }
     log_job(&problem, &outcome, mode);
+    let reads = outcome
+        .reads
+        .into_iter()
+        .map(|read| SamplerResult {
+            spins: read.spins,
+            energy_milli: read.energy,
+        })
+        .collect();
     Ok(reads)
 }
 
@@ -266,7 +297,8 @@ impl Sampler for DipolarSampler {
         params: &SampleParams,
     ) -> Result<Vec<SamplerResult>, SampleError> {
         check_sample_size(graph.h.len(), graph.edges.len())?;
-        into_result(job_reads(graph, params, None, None, &self.mode(), None))
+        job_reads(graph, params, None, None, &self.mode(), None)
+            .map_err(StreamKernelError::into_sample_error)
     }
 
     fn accepts_warm_start() -> bool {
@@ -280,14 +312,8 @@ impl Sampler for DipolarSampler {
         warm: &WarmStart,
     ) -> Result<Vec<SamplerResult>, SampleError> {
         check_sample_size(graph.h.len(), graph.edges.len())?;
-        into_result(job_reads(
-            graph,
-            params,
-            Some(&warm.spins),
-            None,
-            &self.mode(),
-            None,
-        ))
+        job_reads(graph, params, Some(&warm.spins), None, &self.mode(), None)
+            .map_err(StreamKernelError::into_sample_error)
     }
 
     fn accepts_family_metadata() -> bool {
@@ -303,14 +329,8 @@ impl Sampler for DipolarSampler {
     ) -> Result<Vec<SamplerResult>, SampleError> {
         check_sample_size(graph.h.len(), graph.edges.len())?;
         let starts = warm.map(|w| w.spins.as_slice());
-        into_result(job_reads(
-            graph,
-            params,
-            starts,
-            Some(family),
-            &self.mode(),
-            None,
-        ))
+        job_reads(graph, params, starts, Some(family), &self.mode(), None)
+            .map_err(StreamKernelError::into_sample_error)
     }
 
     fn declaration() -> Declaration {
@@ -326,7 +346,7 @@ impl Sampler for DipolarSampler {
     }
 
     fn declared_stream_width() -> u32 {
-        u32::try_from(crate::host_parallelism()).unwrap_or(u32::MAX)
+        crate::default_declared_stream_width()
     }
 
     fn apply_config(&self, backend_toml: &str) {
@@ -374,14 +394,10 @@ impl Sampler for DipolarSampler {
                     &current(&cell),
                     guard,
                 )
-                .map_err(|failure| match failure {
-                    Failure::Rejected(error) => StreamKernelError::Reject(error),
-                    Failure::Cancelled => StreamKernelError::Cancelled,
-                })
             },
             jobs,
             out,
-            cancel,
+            &cancel,
         );
     }
 }
@@ -389,7 +405,7 @@ impl Sampler for DipolarSampler {
 #[cfg(test)]
 mod tests {
     use super::{dipolar_reads, mode_of, DipolarSampler, DipolarToml, Mode, DEFECTS_V1};
-    use crate::postprocess::sampler::Failure;
+    use crate::StreamKernelError;
     use quip_solver_conformance::families::{export_instances, reference_revision};
     use quip_solver_core::families::FamilyTable;
     use quip_solver_core::ising_generators::family::BaseTopology;
@@ -494,7 +510,7 @@ mod tests {
         );
         assert!(matches!(
             result,
-            Err(Failure::Rejected(SampleError::Declined(ref detail)))
+            Err(StreamKernelError::Reject(SampleError::Declined(ref detail)))
                 if detail.contains("insufficient physical evidence")
         ));
     }
@@ -507,9 +523,15 @@ mod tests {
             ..DipolarToml::default()
         };
         assert_eq!(mode_of(&config(None, None)), Ok(Mode::default()));
-        assert!(mode_of(&config(Some("measured"), None)).is_err());
-        assert!(mode_of(&config(None, Some(0.0))).is_err());
-        assert!(mode_of(&config(None, Some(f64::NAN))).is_err());
+        let err = mode_of(&config(Some("measured"), None))
+            .expect_err("unknown evidence value must be refused");
+        assert!(err.contains("evidence"), "unexpected error: {err}");
+        let err =
+            mode_of(&config(None, Some(0.0))).expect_err("zero budget_seconds must be refused");
+        assert!(err.contains("budget_seconds"), "unexpected error: {err}");
+        let err =
+            mode_of(&config(None, Some(f64::NAN))).expect_err("NaN budget_seconds must be refused");
+        assert!(err.contains("budget_seconds"), "unexpected error: {err}");
         let (family_params, instance, graph) = reference_job();
         let refused = mode_of(&config(Some("measured"), None));
         assert!(matches!(
@@ -522,7 +544,7 @@ mod tests {
                 &refused,
                 None
             ),
-            Err(Failure::Rejected(SampleError::Declined(_)))
+            Err(StreamKernelError::Reject(SampleError::Declined(_)))
         ));
     }
 

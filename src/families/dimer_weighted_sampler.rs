@@ -69,6 +69,22 @@ const TWISTED_DIMER: &[FamilyClaim] = &[FamilyClaim {
 }];
 
 /// The CPU sampler behind `quip-cpu-dimer`.
+///
+/// # Examples
+///
+/// ```
+/// use quip_solver_cpu::{DimerSampler, IsingGraph, SampleParams};
+/// use quip_solver_core::{SampleError, Sampler};
+///
+/// # fn main() -> Result<(), SampleError> {
+/// let sampler = DimerSampler::new();
+/// let graph = IsingGraph::new(vec![0.0, 0.0], vec![-1.0], vec![(0, 1)]);
+/// let params = SampleParams { num_reads: 2, num_sweeps: 16, seed: 1, ..Default::default() };
+/// let results = sampler.sample(&graph, &params)?;
+/// assert_eq!(results.len(), 2);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Default)]
 pub struct DimerSampler {
     /// 0 means use host parallelism.
@@ -85,12 +101,6 @@ impl DimerSampler {
 
 /// The tiles and the pairs of an instance.
 type Structure = (Vec<[u32; 4]>, Vec<(u32, u32)>);
-
-/// Why a family job produced no reads.
-enum Failure {
-    Rejected(SampleError),
-    Cancelled,
-}
 
 /// The tiles and pairs of a validated instance, or `None` when the instance
 /// does not fit the job graph.
@@ -109,11 +119,11 @@ fn dimer_reads(
     params: &SampleParams,
     family: &FamilyContext,
     cancel: Option<(&CancelToken, Option<u64>)>,
-) -> Result<Vec<SamplerResult>, Failure> {
+) -> Result<Vec<SamplerResult>, StreamKernelError> {
     let Some((tiles, pairs)) = structure(graph, family.instance()) else {
-        return Err(Failure::Rejected(SampleError::Declined(
-            "the twisted-ice-dimer instance does not fit its job graph".to_owned(),
-        )));
+        return Err(StreamKernelError::declined(
+            "the twisted-ice-dimer instance does not fit its job graph",
+        ));
     };
     structured_reads(graph, params, &tiles, &pairs, cancel)
 }
@@ -126,15 +136,15 @@ fn structured_reads(
     tiles: &[[u32; 4]],
     pairs: &[(u32, u32)],
     cancel: Option<(&CancelToken, Option<u64>)>,
-) -> Result<Vec<SamplerResult>, Failure> {
-    let declined = |message: String| Failure::Rejected(SampleError::Declined(message));
+) -> Result<Vec<SamplerResult>, StreamKernelError> {
     let started = Instant::now();
-    let prepared = DimerGraph::new(graph, tiles, pairs).map_err(|e| declined(e.to_string()))?;
+    let prepared = DimerGraph::new(graph, tiles, pairs)
+        .map_err(|e| StreamKernelError::declined(e.to_string()))?;
     let (states, stats) = prepared
         .sample(params, DIMER_METHOD, cancel)
         .map_err(|e| match e {
-            DimerError::Cancelled => Failure::Cancelled,
-            DimerError::Invalid(message) => declined(message),
+            DimerError::Cancelled => StreamKernelError::Cancelled,
+            DimerError::Invalid(message) => StreamKernelError::declined(message),
         })?;
     let reads: Vec<SamplerResult> = states
         .into_iter()
@@ -199,12 +209,7 @@ impl Sampler for DimerSampler {
             return self.sample(graph, params);
         }
         check_sample_size(graph.h.len(), graph.edges.len())?;
-        match dimer_reads(graph, params, family, None) {
-            Ok(reads) => Ok(reads),
-            Err(Failure::Rejected(error)) => Err(error),
-            // Without a token the kernel never reports a cancel.
-            Err(Failure::Cancelled) => Err(SampleError::Declined("cancelled".to_owned())),
-        }
+        dimer_reads(graph, params, family, None).map_err(StreamKernelError::into_sample_error)
     }
 
     fn declaration() -> Declaration {
@@ -220,14 +225,11 @@ impl Sampler for DimerSampler {
     }
 
     fn declared_stream_width() -> u32 {
-        u32::try_from(crate::host_parallelism()).unwrap_or(u32::MAX)
+        crate::default_declared_stream_width()
     }
 
     fn apply_config(&self, backend_toml: &str) {
-        if let Err(e) = crate::apply_num_cpus(&self.num_cpus, backend_toml) {
-            tracing::error!(error = %e, "cpu num_cpus rejected");
-            crate::reject_num_cpus(e);
-        }
+        crate::apply_num_cpus_or_reject(&self.num_cpus, backend_toml);
     }
 
     /// Every job comes through here, because the sampler accepts family
@@ -246,26 +248,22 @@ impl Sampler for DimerSampler {
                     .map_err(StreamKernelError::Reject)?;
                 let guard = Some((token, job.job.watermark));
                 if let Some(family) = job.family.as_ref().filter(|f| is_twisted_dimer(f)) {
-                    return dimer_reads(graph, params, family, guard).map_err(
-                        |failure| match failure {
-                            Failure::Rejected(error) => StreamKernelError::Reject(error),
-                            Failure::Cancelled => StreamKernelError::Cancelled,
-                        },
-                    );
+                    return dimer_reads(graph, params, family, guard);
                 }
                 sample_ising_cancellable(graph, params, crate::Algorithm::Sa, guard)
                     .map_err(|_| StreamKernelError::Cancelled)
             },
             jobs,
             out,
-            cancel,
+            &cancel,
         );
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{structure, structured_reads, Failure, TWISTED_DIMER_V1};
+    use super::{structure, structured_reads, TWISTED_DIMER_V1};
+    use crate::StreamKernelError;
     use quip_solver_conformance::families::{export_instances, reference_revision};
     use quip_solver_core::ising_generators::family::BaseTopology;
     use quip_solver_core::{IsingGraph, SampleError, SampleParams};
@@ -354,7 +352,7 @@ mod tests {
         graph.h[0] = 0.5;
         assert!(matches!(
             structured_reads(&graph, &params(1), &tiles, &pairs, None),
-            Err(Failure::Rejected(SampleError::Declined(_)))
+            Err(StreamKernelError::Reject(SampleError::Declined(_)))
         ));
     }
 }

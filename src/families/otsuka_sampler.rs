@@ -72,6 +72,22 @@ const SINGLE_EVERY: usize = 1;
 pub(crate) const PAIRS_SECTION: u16 = 3;
 
 /// The CPU sampler behind `quip-cpu-otsuka`.
+///
+/// # Examples
+///
+/// ```
+/// use quip_solver_cpu::{IsingGraph, OtsukaSampler, SampleParams};
+/// use quip_solver_core::{SampleError, Sampler};
+///
+/// # fn main() -> Result<(), SampleError> {
+/// let sampler = OtsukaSampler::new();
+/// let graph = IsingGraph::new(vec![0.0, 0.0], vec![-1.0], vec![(0, 1)]);
+/// let params = SampleParams { num_reads: 2, num_sweeps: 16, seed: 1, ..Default::default() };
+/// let results = sampler.sample(&graph, &params)?;
+/// assert_eq!(results.len(), 2);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Default)]
 pub struct OtsukaSampler {
     /// 0 means use host parallelism.
@@ -256,14 +272,11 @@ impl Sampler for OtsukaSampler {
     }
 
     fn declared_stream_width() -> u32 {
-        u32::try_from(crate::host_parallelism()).unwrap_or(u32::MAX)
+        crate::default_declared_stream_width()
     }
 
     fn apply_config(&self, backend_toml: &str) {
-        if let Err(e) = crate::apply_num_cpus(&self.num_cpus, backend_toml) {
-            tracing::error!(error = %e, "cpu num_cpus rejected");
-            crate::reject_num_cpus(e);
-        }
+        crate::apply_num_cpus_or_reject(&self.num_cpus, backend_toml);
     }
 
     /// Every job comes through here, because the sampler accepts family
@@ -295,7 +308,7 @@ impl Sampler for OtsukaSampler {
             },
             jobs,
             out,
-            cancel,
+            &cancel,
         );
     }
 }

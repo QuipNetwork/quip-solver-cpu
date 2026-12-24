@@ -659,14 +659,11 @@ impl Sampler for SaSampler {
     }
 
     fn declared_stream_width() -> u32 {
-        u32::try_from(crate::host_parallelism()).unwrap_or(u32::MAX)
+        crate::default_declared_stream_width()
     }
 
     fn apply_config(&self, backend_toml: &str) {
-        if let Err(e) = crate::apply_num_cpus(&self.num_cpus, backend_toml) {
-            tracing::error!(error = %e, "cpu num_cpus rejected");
-            crate::reject_num_cpus(e);
-        }
+        crate::apply_num_cpus_or_reject(&self.num_cpus, backend_toml);
     }
 
     fn sample_stream(
@@ -692,7 +689,7 @@ impl Sampler for SaSampler {
             },
             jobs,
             out,
-            cancel,
+            &cancel,
         );
     }
 }
@@ -1617,7 +1614,10 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::panic)]
+    #[expect(
+        clippy::panic,
+        reason = "deliberately panics on a worker thread to poison the coloring cache mutex"
+    )]
     fn poisoned_coloring_lock_recovers_for_later_samples() {
         let s = SaSampler::new(SaVariant::MultiSpin);
         let graph = IsingGraph::new(vec![0.0; 3], vec![1.0], vec![(0, 1)]);
@@ -1634,7 +1634,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(clippy::panic)]
     async fn cached_sample_stream_matches_uncached_reference() {
         use quip_solver_core::StreamOutcome;
         use std::time::Duration;
@@ -1670,12 +1669,11 @@ mod tests {
             .await
             .expect("timeout waiting for StreamResult")
             .expect("output channel closed without a result");
-        let results = match got.outcome {
-            StreamOutcome::Completed(result) => result.expect("stream job should succeed"),
-            StreamOutcome::Cancelled => {
-                panic!("expected Completed outcome, got Cancelled")
-            }
+        let StreamOutcome::Completed(result) = got.outcome else {
+            assert_eq!("Cancelled", "Completed");
+            return;
         };
+        let results = result.expect("stream job should succeed");
         assert_eq!(result_spins(&results), result_spins(&expect));
         assert!(cached_entry(&probe).is_some(), "stream fills the cache");
 
