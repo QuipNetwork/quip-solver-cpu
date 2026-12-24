@@ -1,14 +1,12 @@
 //! Greedy and depth-limited branching worm walks for [`PairWorm`].
 
 use super::{flip, PairWorm, WormOptions};
+use crate::kernel_common::{xorshift64_next, XORSHIFT64_ZERO_SEED};
 use crate::postprocess::greedy::Ising;
 
 /// The research `dfs` gives up on a branch that would save more stack
 /// entries than this.
 const STACK_SAVE: usize = 64;
-
-/// The xorshift64 state for a zero seed.
-const ZERO_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// The state of one worm descent: the source's `Walk`.
 pub(super) struct Walk<'a> {
@@ -54,16 +52,17 @@ impl<'a> Walk<'a> {
             cum: 0,
             max_len: opts.max_len,
             temp: opts.temp,
-            rng: if seed == 0 { ZERO_SEED } else { seed },
+            rng: if seed == 0 {
+                XORSHIFT64_ZERO_SEED
+            } else {
+                seed
+            },
         }
     }
 
     /// The source's xorshift64.
     pub(super) fn draw(&mut self) -> u64 {
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        self.rng
+        xorshift64_next(&mut self.rng)
     }
 
     fn charge(&self, t: u32) -> i32 {

@@ -113,6 +113,7 @@ impl Method {
     };
 }
 
+#[derive(Debug)]
 struct WeightedGraph {
     neighbors: Vec<Vec<(usize, i32)>>,
 }
@@ -219,6 +220,7 @@ fn block_energies(len: usize, internal: &[(usize, usize, i32)]) -> Vec<i32> {
         .collect()
 }
 
+#[derive(Debug)]
 struct Group {
     nodes: Vec<usize>,
     internal: Vec<(usize, usize, i32)>,
@@ -346,7 +348,7 @@ struct State {
 
 impl State {
     fn new(graph: &WeightedGraph, packed: MscState) -> Self {
-        let spins = packed.spins().to_vec();
+        let spins = packed.into_spins();
         let mut fields = vec![[0; LANES]; spins.len()];
         for (u, neighbors) in graph.neighbors.iter().enumerate() {
             for &(v, j) in neighbors {
@@ -709,9 +711,11 @@ mod tests {
         let (base, _) = fixture(9, 1);
         let graph = WeightedGraph::new(&base).expect("milliweights");
         for nodes in [vec![0], (0..9).collect::<Vec<_>>(), vec![]] {
-            assert!(Group::build(&graph, &[nodes]).is_err());
+            let err = Group::build(&graph, &[nodes]).expect_err("out-of-range block size");
+            assert!(matches!(err, DimerError::Invalid(_)), "unexpected {err:?}");
         }
-        assert!(Group::build(&graph, &[(0..8).collect()]).is_ok());
+        let groups = Group::build(&graph, &[(0..8).collect()]).expect("8-spin block is valid");
+        assert_eq!(groups.len(), 1);
     }
 
     #[test]
@@ -719,13 +723,17 @@ mod tests {
         let (base, _) = fixture(4, 2);
         let graph = WeightedGraph::new(&base).expect("milliweights");
         for nodes in [vec![0, 1, 1, 2], vec![0, 1, 2, 99]] {
-            assert!(Group::build(&graph, &[nodes]).is_err(), "repeat or range");
+            let err = Group::build(&graph, &[nodes]).expect_err("repeat or range");
+            assert!(matches!(err, DimerError::Invalid(_)), "unexpected {err:?}");
         }
         // Spin 5 has only weak bonds to spins 0 through 3, so {4, 5} has no
         // bond between its members.
-        assert!(Group::build(&graph, &[vec![4, 5]]).is_err(), "unconnected");
+        let err = Group::build(&graph, &[vec![4, 5]]).expect_err("unconnected");
+        assert!(matches!(err, DimerError::Invalid(_)), "unexpected {err:?}");
         // Blocks may share a spin, as tetrahedra of the family do.
-        assert!(Group::build(&graph, &[vec![0, 1, 2, 3], vec![3, 4]]).is_ok());
+        let shared =
+            Group::build(&graph, &[vec![0, 1, 2, 3], vec![3, 4]]).expect("shared spin is valid");
+        assert_eq!(shared.len(), 2);
     }
 
     #[test]
@@ -733,21 +741,22 @@ mod tests {
         let edges = vec![(0, 1), (1, 2)];
         let with =
             |h: Vec<f64>, j: Vec<f64>| WeightedGraph::new(&IsingGraph::new(h, j, edges.clone()));
-        assert!(with(vec![0.0; 3], vec![1.0, -0.062]).is_ok());
-        assert!(
-            with(vec![0.0, 0.001, 0.0], vec![1.0, 1.0]).is_err(),
-            "field"
-        );
-        assert!(with(vec![0.0; 3], vec![1.0, 0.0005]).is_err(), "inexact");
-        assert!(
-            with(vec![0.0; 3], vec![1.0, f64::NAN]).is_err(),
-            "not finite"
-        );
-        assert!(with(vec![0.0; 3], vec![1.0, 1.0e9]).is_err(), "oversize");
+        let valid = with(vec![0.0; 3], vec![1.0, -0.062]).expect("exact milliweights");
+        assert_eq!(valid.neighbors.len(), 3);
+        let err = with(vec![0.0, 0.001, 0.0], vec![1.0, 1.0]).expect_err("field");
+        assert!(matches!(err, DimerError::Invalid(_)), "unexpected {err:?}");
+        let err = with(vec![0.0; 3], vec![1.0, 0.0005]).expect_err("inexact");
+        assert!(matches!(err, DimerError::Invalid(_)), "unexpected {err:?}");
+        let err = with(vec![0.0; 3], vec![1.0, f64::NAN]).expect_err("not finite");
+        assert!(matches!(err, DimerError::Invalid(_)), "unexpected {err:?}");
+        let err = with(vec![0.0; 3], vec![1.0, 1.0e9]).expect_err("oversize");
+        assert!(matches!(err, DimerError::Invalid(_)), "unexpected {err:?}");
         let many = (0..300_000usize).map(|i| (i, i + 1)).collect::<Vec<_>>();
         let heavy = IsingGraph::new(vec![0.0; 300_001], vec![500.0; many.len()], many);
-        assert!(WeightedGraph::new(&heavy).is_err(), "sum overflow");
+        let err = WeightedGraph::new(&heavy).expect_err("sum overflow");
+        assert!(matches!(err, DimerError::Invalid(_)), "unexpected {err:?}");
         let looped = IsingGraph::new(vec![0.0; 2], vec![1.0], vec![(0, 0)]);
-        assert!(WeightedGraph::new(&looped).is_err(), "self loop");
+        let err = WeightedGraph::new(&looped).expect_err("self loop");
+        assert!(matches!(err, DimerError::Invalid(_)), "unexpected {err:?}");
     }
 }

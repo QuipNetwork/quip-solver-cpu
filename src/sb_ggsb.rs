@@ -33,8 +33,8 @@ use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
 use crate::sb_core::{
-    draw_initial_conditions, gauge_fixed_spins, pump, read_seed, Coupling, Real, SbGraph,
-    SbVariant, A0, DT,
+    draw_initial_conditions, empty_reads, gauge_fixed_spins, pump, read_seed, Coupling, Real,
+    SbGraph, SbVariant, A0, DT,
 };
 
 /// Globally guided SB settings. Defaults are the reference's discrete-form
@@ -205,13 +205,7 @@ pub fn sample_ggsb(
     let m = g.num_particles();
     let n = g.num_nodes();
     if m == 0 {
-        let energy = energy_milli(&[], &graph.h, &graph.j, &graph.edges);
-        return (0..b)
-            .map(|_| SamplerResult {
-                spins: Vec::new(),
-                energy_milli: energy,
-            })
-            .collect();
+        return empty_reads(graph, b);
     }
     let n_step = params.num_sweeps.max(1);
 

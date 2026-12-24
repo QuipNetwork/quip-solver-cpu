@@ -124,6 +124,12 @@ impl Default for GibbsConfig {
 
 impl GibbsConfig {
     /// Reject settings the host cannot serve. Call once at startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::NoWorkers`] when `workers == 0`, or
+    /// [`ConfigError::Oversubscribed`] when `workers` exceeds the host's
+    /// available parallelism.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.workers == 0 {
             return Err(ConfigError::NoWorkers);
@@ -285,26 +291,31 @@ pub fn sample_gibbs_parallel(
     params: &SampleParams,
     workers: usize,
 ) -> Vec<SamplerResult> {
-    sample_gibbs_with(
+    let cpu = CpuGraph::from_base(graph);
+    let coloring = Coloring::new(&cpu);
+    sample_gibbs_colored(
         graph,
+        &cpu,
+        &coloring,
         params,
-        &GibbsConfig {
-            workers,
-            parallelism: GibbsParallelism::Reads,
-            max_colors: None,
-        },
+        workers,
+        GibbsParallelism::Reads,
     )
-    .expect("a config with no colour budget cannot fail")
 }
 
 /// Sample under a full [`GibbsConfig`], rejecting a graph that colours worse
 /// than the configured budget.
+///
+/// # Errors
+///
+/// Returns [`ConfigError::TooManyColors`] when `config.max_colors` is `Some`
+/// and the greedy colouring of `graph` requires more colour classes than the
+/// configured budget.
 pub fn sample_gibbs_with(
     graph: &IsingGraph,
     params: &SampleParams,
     config: &GibbsConfig,
 ) -> Result<Vec<SamplerResult>, ConfigError> {
-    let workers = config.workers;
     let cpu = CpuGraph::from_base(graph);
     let coloring = Coloring::new(&cpu);
     if let Some(allowed) = config.max_colors {
@@ -313,6 +324,24 @@ pub fn sample_gibbs_with(
             return Err(ConfigError::TooManyColors { needed, allowed });
         }
     }
+    Ok(sample_gibbs_colored(
+        graph,
+        &cpu,
+        &coloring,
+        params,
+        config.workers,
+        config.parallelism,
+    ))
+}
+
+fn sample_gibbs_colored(
+    graph: &IsingGraph,
+    cpu: &CpuGraph,
+    coloring: &Coloring,
+    params: &SampleParams,
+    workers: usize,
+    parallelism: GibbsParallelism,
+) -> Vec<SamplerResult> {
     let betas = crate::kernel_common::build_beta_schedule(graph, params);
     let sweeps_per_beta =
         crate::kernel_common::effective_sweeps_per_beta(params.num_sweeps, params.sweeps_per_beta);
@@ -320,11 +349,7 @@ pub fn sample_gibbs_with(
     let num_reads = params.num_reads.max(1);
 
     let one_read = |read_idx: usize| -> SamplerResult {
-        let seed = params
-            .seed
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .wrapping_add(read_idx as u64)
-            .wrapping_add(1);
+        let seed = crate::kernel_common::read_seed(params.seed, read_idx);
         // Initial spins come from the same counter-based stream as the
         // sweeps, so the starting point is worker-count independent too.
         let spins: Vec<AtomicI8> = (0..n)
@@ -335,19 +360,11 @@ pub fn sample_gibbs_with(
             .collect();
         // Under `Reads` this worker owns the whole read, so the inner kernel
         // runs single-threaded and never reaches the class barrier.
-        let inner = match config.parallelism {
+        let inner = match parallelism {
             GibbsParallelism::Reads => 1,
             GibbsParallelism::Colors => workers,
         };
-        gibbs_read(
-            &cpu,
-            &coloring,
-            &betas,
-            sweeps_per_beta,
-            seed,
-            inner,
-            &spins,
-        );
+        gibbs_read(cpu, coloring, &betas, sweeps_per_beta, seed, inner, &spins);
         let out: Vec<i8> = spins.iter().map(|a| a.load(Ordering::Relaxed)).collect();
         SamplerResult {
             energy_milli: energy_milli(&out, &graph.h, &graph.j, &graph.edges),
@@ -355,7 +372,7 @@ pub fn sample_gibbs_with(
         }
     };
 
-    let results: Vec<SamplerResult> = match config.parallelism {
+    match parallelism {
         GibbsParallelism::Colors => (0..num_reads).map(one_read).collect(),
         GibbsParallelism::Reads => {
             let indices: Vec<usize> = (0..num_reads).collect();
@@ -371,12 +388,11 @@ pub fn sample_gibbs_with(
                     .collect();
                 handles
                     .into_iter()
-                    .flat_map(|h| h.join().expect("gibbs read worker"))
+                    .flat_map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
                     .collect()
             })
         }
-    };
-    Ok(results)
+    }
 }
 
 #[cfg(test)]
@@ -532,15 +548,34 @@ mod tests {
         );
     }
 
-    /// Hypothesis: the default configuration is valid on any host and asks for
-    /// the measured best worker count.
+    /// Hypothesis: the default configuration asks for the measured best worker
+    /// count and validates consistently with host parallelism.
     #[test]
     fn the_default_config_is_valid_and_uses_four_workers() {
         let c = GibbsConfig::default();
-        assert_eq!(c.workers, 4);
+        assert_eq!(c.workers, DEFAULT_GIBBS_WORKERS);
         assert_eq!(c.parallelism, GibbsParallelism::Reads);
         assert_eq!(c.max_colors, None);
-        assert_eq!(c.validate(), Ok(()));
+        let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+        if available >= DEFAULT_GIBBS_WORKERS {
+            assert_eq!(c.validate(), Ok(()));
+        } else {
+            assert_eq!(
+                c.validate(),
+                Err(ConfigError::Oversubscribed {
+                    requested: DEFAULT_GIBBS_WORKERS,
+                    available,
+                })
+            );
+        }
+        assert_eq!(
+            GibbsConfig {
+                workers: 1,
+                ..Default::default()
+            }
+            .validate(),
+            Ok(())
+        );
     }
 
     /// Hypothesis: a graph needing more classes than the budget is rejected
@@ -573,7 +608,8 @@ mod tests {
             max_colors: Some(3),
             ..Default::default()
         };
-        assert!(sample_gibbs_with(&g, &p, &ok).is_ok());
+        let results = sample_gibbs_with(&g, &p, &ok).expect("budget of 3 covers a triangle");
+        assert_eq!(results.len(), 1);
     }
 
     /// Hypothesis: an empty graph has no classes, so the kernel does nothing

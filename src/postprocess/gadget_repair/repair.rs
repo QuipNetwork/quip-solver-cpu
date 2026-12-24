@@ -6,34 +6,38 @@ use quip_solver_core::CancelToken;
 
 use super::structure::{ArcMap, Structure};
 use super::{ClockSpec, GadgetError, RepairStats};
+use crate::kernel_common::{xorshift64_next, XORSHIFT64_ZERO_SEED};
 use crate::postprocess::greedy::{DescentError, Greedy, Ising};
 
-/// The xorshift64 state for a zero seed.
-const ZERO_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+/// Stopping boundary for a repair clock.
+enum ClockLimit {
+    Deadline(Instant),
+    Ticks(u64),
+}
 
 /// The clock of a repair: the elapsed time against a deadline, or a count of
 /// clock reads. Each cancel check rides on a clock read.
 struct Clock<'a> {
-    deadline: Option<Instant>,
-    limit: u64,
+    limit: ClockLimit,
     reads: u64,
     cancel: Option<(&'a CancelToken, Option<u64>)>,
     cancelled: bool,
 }
 
-impl<'a> Clock<'a> {
-    fn from_spec(spec: ClockSpec<'a>) -> Self {
+impl<'a> From<ClockSpec<'a>> for Clock<'a> {
+    fn from(spec: ClockSpec<'a>) -> Self {
         match spec {
             ClockSpec::Seconds(seconds, cancel) => Self::deadline(seconds, cancel),
             ClockSpec::Ticks(limit, cancel) => Self::ticks(limit, cancel),
         }
     }
+}
 
+impl<'a> Clock<'a> {
     fn deadline(seconds: f64, cancel: Option<(&'a CancelToken, Option<u64>)>) -> Self {
         let span = Duration::try_from_secs_f64(seconds.max(0.0)).unwrap_or(Duration::ZERO);
         Self {
-            deadline: Some(Instant::now() + span),
-            limit: 0,
+            limit: ClockLimit::Deadline(Instant::now() + span),
             reads: 0,
             cancel,
             cancelled: false,
@@ -42,8 +46,7 @@ impl<'a> Clock<'a> {
 
     fn ticks(limit: u64, cancel: Option<(&'a CancelToken, Option<u64>)>) -> Self {
         Self {
-            deadline: None,
-            limit,
+            limit: ClockLimit::Ticks(limit),
             reads: 0,
             cancel,
             cancelled: false,
@@ -60,9 +63,9 @@ impl<'a> Clock<'a> {
             self.cancelled = true;
             return false;
         }
-        match self.deadline {
-            Some(deadline) => Instant::now() <= deadline,
-            None => self.reads <= self.limit,
+        match self.limit {
+            ClockLimit::Deadline(deadline) => Instant::now() <= deadline,
+            ClockLimit::Ticks(limit) => self.reads <= limit,
         }
     }
 
@@ -78,10 +81,7 @@ impl<'a> Clock<'a> {
 }
 
 fn xs64(x: &mut u64) -> u64 {
-    *x ^= *x << 13;
-    *x ^= *x >> 7;
-    *x ^= *x << 17;
-    *x
+    xorshift64_next(x)
 }
 
 /// The tables of the repair: the model, the unit moves with their internal
@@ -268,7 +268,11 @@ impl<'r, 'c> Run<'r, 'c> {
             chain_id: 0,
             n_starts: repair.starts_for(options.starts),
             depth: options.depth,
-            rng: if seed == 0 { ZERO_SEED } else { seed },
+            rng: if seed == 0 {
+                XORSHIFT64_ZERO_SEED
+            } else {
+                seed
+            },
             clock,
             chains_kept: 0,
             sweeps: 0,
@@ -570,7 +574,7 @@ impl Repair {
         clock: ClockSpec<'_>,
     ) -> Result<(i64, RepairStats, u64), DescentError> {
         self.greedy.check(s)?;
-        let mut r = Run::new(self, s, options, seed, Clock::from_spec(clock));
+        let mut r = Run::new(self, s, options, seed, Clock::from(clock));
         let mut state = SearchState {
             e: 0,
             best_e: 0,

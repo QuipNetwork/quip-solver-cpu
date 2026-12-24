@@ -303,10 +303,7 @@ pub(crate) fn sample_sa_scalar(
             }
         }
         // Distinct stream per read; seed 0 still diversifies via read index.
-        let seed = base_seed
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .wrapping_add(read_idx as u64)
-            .wrapping_add(1);
+        let seed = crate::kernel_common::read_seed(base_seed, read_idx);
         let mut rng = SmallRng::seed_from_u64(seed);
         let spins = {
             let _s = info_span!("anneal_read").entered();

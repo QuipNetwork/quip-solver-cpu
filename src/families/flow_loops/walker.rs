@@ -5,8 +5,9 @@ use std::time::Instant;
 
 use super::{
     gap, gap_squares, Accepted, LoopError, LoopKernel, MoveKind, ReadRecord, Score, Stop,
-    MAX_LOOP_LEN, MAX_SWEEPS, ZERO_BUDGET_PER_LINK, ZERO_SEED,
+    MAX_LOOP_LEN, MAX_SWEEPS, ZERO_BUDGET_PER_LINK,
 };
+use crate::kernel_common::{xorshift64_next, XORSHIFT64_ZERO_SEED};
 
 /// The search hooks: the cancel check and the optional observer.
 pub(super) struct Hooks<'c, 'o> {
@@ -58,7 +59,7 @@ impl<'k, 't> Walker<'k, 't> {
             charges: start.charges,
             score: start.score,
             deadline: start.deadline,
-            rng: ZERO_SEED,
+            rng: XORSHIFT64_ZERO_SEED,
             path: Vec::with_capacity(MAX_LOOP_LEN),
             in_path: vec![false; links],
             touched: Vec::with_capacity(MAX_LOOP_LEN + 1),
@@ -95,10 +96,7 @@ impl<'k, 't> Walker<'k, 't> {
     }
 
     fn draw(&mut self) -> u64 {
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        self.rng
+        xorshift64_next(&mut self.rng)
     }
 
     fn out_of_time(&self) -> bool {
@@ -184,17 +182,17 @@ impl<'k, 't> Walker<'k, 't> {
     }
 
     fn apply_delta(&mut self, gaps: i64, objective: i64) -> Result<(), LoopError> {
-        let bad = LoopError::Rescore("a running score leaves its range");
+        let bad = || LoopError::Rescore("a running score leaves its range");
         self.score.gap_squares = self
             .score
             .gap_squares
             .checked_add_signed(gaps)
-            .ok_or(bad.clone())?;
+            .ok_or_else(bad)?;
         self.score.objective = self
             .score
             .objective
             .checked_add_signed(objective)
-            .ok_or(bad)?;
+            .ok_or_else(bad)?;
         Ok(())
     }
 
@@ -351,7 +349,11 @@ impl<'k, 't> Walker<'k, 't> {
     /// sweep has no strict improvement. Returns `false` when the deadline
     /// stopped it.
     fn worm(&mut self, seed: u64, hooks: &mut Hooks<'_, '_>) -> Result<bool, LoopError> {
-        self.rng = if seed == 0 { ZERO_SEED } else { seed };
+        self.rng = if seed == 0 {
+            XORSHIFT64_ZERO_SEED
+        } else {
+            seed
+        };
         let links = self.spins.len();
         let mut zero_budget = ZERO_BUDGET_PER_LINK.saturating_mul(links as u64);
         let mut order: Vec<usize> = (0..links).collect();

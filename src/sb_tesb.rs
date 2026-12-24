@@ -31,8 +31,8 @@ use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
 use crate::sb_core::{
-    draw_initial_conditions, gauge_fixed_spins, read_seed, sb_step, Real, SbGraph, SbVariant,
-    Trajectory,
+    draw_initial_conditions, empty_reads, gauge_fixed_spins, read_seed, sb_step, Real, SbGraph,
+    SbVariant, Trajectory,
 };
 
 /// Salt on the job seed for the warm-up replica streams, so they never share
@@ -81,25 +81,15 @@ pub(crate) fn phase_steps(total: usize, alpha: f32) -> (usize, usize) {
     (total - check, check)
 }
 
-fn empty_reads(graph: &IsingGraph, num_reads: usize) -> Vec<SamplerResult> {
-    let energy = energy_milli(&[], &graph.h, &graph.j, &graph.edges);
-    (0..num_reads)
-        .map(|_| SamplerResult {
-            spins: Vec::new(),
-            energy_milli: energy,
-        })
-        .collect()
-}
-
-/// Run the warm-up and return the stored columns, gauge-fixed, ancilla
-/// dropped. Empty when the warm-up has no steps or no replicas.
-pub(crate) fn warm_up_columns(
-    graph: &IsingGraph,
+/// Run the warm-up on a prebuilt [`SbGraph`] and return the stored columns,
+/// gauge-fixed, ancilla dropped. Empty when the warm-up has no steps or no
+/// replicas.
+fn warm_up_columns_on(
+    g: &SbGraph,
     params: &SampleParams,
     variant: SbVariant,
     cfg: TesbConfig,
 ) -> Vec<Vec<i8>> {
-    let g = SbGraph::from_base(graph);
     let m = g.num_particles();
     let (k_warm, _) = phase_steps(params.num_sweeps, cfg.alpha);
     if m == 0 || k_warm == 0 {
@@ -113,11 +103,30 @@ pub(crate) fn warm_up_columns(
             let (x, y) = draw_initial_conditions(m, &mut rng);
             let mut t = Trajectory::new(x, y, heated, controlled);
             for k in 0..k_warm {
-                sb_step(&g, k, k_warm, variant, &mut t, None);
+                sb_step(g, k, k_warm, variant, &mut t, None);
             }
-            gauge_fixed_spins(&g, &t.x)
+            gauge_fixed_spins(g, &t.x)
         })
         .collect()
+}
+
+/// Run the warm-up and return the stored columns, gauge-fixed, ancilla
+/// dropped. Empty when the warm-up has no steps or no replicas.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "unit-test helper wrapper around warm_up_columns_on"
+    )
+)]
+pub(crate) fn warm_up_columns(
+    graph: &IsingGraph,
+    params: &SampleParams,
+    variant: SbVariant,
+    cfg: TesbConfig,
+) -> Vec<Vec<i8>> {
+    let g = SbGraph::from_base(graph);
+    warm_up_columns_on(&g, params, variant, cfg)
 }
 
 /// Sample with the two-phase tabu kernel. `variant` selects the base SB form
@@ -141,7 +150,7 @@ pub fn sample_tesb(
     cfg: TesbConfig,
 ) -> Vec<SamplerResult> {
     let num_reads = params.num_reads.max(1);
-    let g = SbGraph::from_base(graph);
+    let mut g = SbGraph::from_base(graph);
     let m = g.num_particles();
     let n = g.num_nodes();
     if m == 0 {
@@ -151,7 +160,7 @@ pub fn sample_tesb(
     let heated = variant.gamma != 0.0;
     let controlled = variant.control != 0.0;
 
-    let tabu = warm_up_columns(graph, params, variant, cfg);
+    let tabu = warm_up_columns_on(&g, params, variant, cfg);
     let mini_batch = cfg.mini_batch.max(1);
     // One shared draw sequence: Algorithm 1 indexes the mini-batch by the step
     // alone, so every replica feels the same field at the same step.
@@ -164,8 +173,7 @@ pub fn sample_tesb(
             .collect()
     };
     let active = !tabu.is_empty() && cfg.beta != 0.0;
-    let mut g_check = g.clone();
-    g_check.scale_c0(cfg.check_c0_scale);
+    g.scale_c0(cfg.check_c0_scale);
     let inv_mb = 1.0 / mini_batch as Real;
     let mut tau: Vec<Real> = vec![0.0; n];
 
@@ -176,7 +184,7 @@ pub fn sample_tesb(
             let mut t = Trajectory::new(x, y, heated, controlled);
             for k in 0..k_check {
                 if !active {
-                    sb_step(&g_check, k, k_check, variant, &mut t, None);
+                    sb_step(&g, k, k_check, variant, &mut t, None);
                     continue;
                 }
                 let idx = &draws[k * mini_batch..(k + 1) * mini_batch];
@@ -192,7 +200,7 @@ pub fn sample_tesb(
                     1.0
                 };
                 sb_step(
-                    &g_check,
+                    &g,
                     k,
                     k_check,
                     variant,
@@ -200,7 +208,7 @@ pub fn sample_tesb(
                     Some((&tau, gauge * cfg.beta)),
                 );
             }
-            let spins = gauge_fixed_spins(&g_check, &t.x);
+            let spins = gauge_fixed_spins(&g, &t.x);
             SamplerResult {
                 energy_milli: energy_milli(&spins, &graph.h, &graph.j, &graph.edges),
                 spins,

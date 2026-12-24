@@ -229,3 +229,88 @@ pub(super) fn share_vertex(lattice: &SquareLattice, i: u32, j: u32) -> Option<bo
             .any(|v| *v == b.tail || *v == b.head),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn wrap_section(kind: u16, payload: &[u8]) -> Vec<u8> {
+        let mut region = Vec::with_capacity(8 + payload.len());
+        region.extend_from_slice(&1u16.to_le_bytes());
+        region.extend_from_slice(&kind.to_le_bytes());
+        region.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        region.extend_from_slice(payload);
+        region
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn section_parsers_never_panic_on_arbitrary_bytes(
+            region in prop::collection::vec(any::<u8>(), 0..128),
+            side in 0u16..16,
+        ) {
+            let _ = parse_charges(&region, side);
+            let _ = parse_incidence(&region);
+            let _ = parse_defects(&region);
+        }
+
+        #[test]
+        fn section_parsers_round_trip_valid_encodings(
+            side in 1u16..=8,
+            raw_labels in prop::collection::vec(any::<i8>(), 0..16),
+            positions in prop::collection::vec(any::<u32>(), 0..16),
+            weight in any::<u64>(),
+            dropped in any::<u64>(),
+            commitment in any::<[u8; 32]>(),
+            obstacles in prop::collection::vec(any::<u32>(), 0..8),
+            pins in prop::collection::vec(any::<u32>(), 0..8),
+        ) {
+            let mut charge_payload = Vec::with_capacity(2 + raw_labels.len());
+            charge_payload.extend_from_slice(&side.to_le_bytes());
+            for &b in &raw_labels {
+                charge_payload.push(b.to_le_bytes()[0]);
+            }
+            let charges = parse_charges(&wrap_section(KIND_CHARGES, &charge_payload), side)
+                .expect("valid charges");
+            prop_assert_eq!(charges.len(), raw_labels.len());
+            for (&b, got) in raw_labels.iter().zip(&charges) {
+                prop_assert_eq!(*got, (b != FREE_LABEL).then_some(b));
+            }
+
+            let mut inc_payload = vec![0u8; 4];
+            for &pos in &positions {
+                inc_payload.extend_from_slice(&pos.to_le_bytes());
+            }
+            let got_pos = parse_incidence(&wrap_section(KIND_INCIDENCE, &inc_payload))
+                .expect("valid incidence");
+            prop_assert_eq!(got_pos, positions);
+
+            let mut def_payload = Vec::new();
+            def_payload.extend_from_slice(&weight.to_le_bytes());
+            def_payload.extend_from_slice(&dropped.to_le_bytes());
+            def_payload.extend_from_slice(&commitment);
+            def_payload.extend_from_slice(&(obstacles.len() as u16).to_le_bytes());
+            for &id in &obstacles {
+                def_payload.extend_from_slice(&id.to_le_bytes());
+            }
+            def_payload.extend_from_slice(&(pins.len() as u16).to_le_bytes());
+            for &id in &pins {
+                def_payload.extend_from_slice(&id.to_le_bytes());
+            }
+            let (got_obs, got_pins, stored) =
+                parse_defects(&wrap_section(KIND_DEFECTS, &def_payload)).expect("valid defects");
+            prop_assert_eq!(got_obs, obstacles);
+            prop_assert_eq!(got_pins, pins);
+            prop_assert_eq!(stored.weight, weight);
+            prop_assert_eq!(stored.dropped, dropped);
+            prop_assert_eq!(stored.commitment, commitment);
+        }
+    }
+}

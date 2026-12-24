@@ -731,3 +731,76 @@ fn arc_record(cursor: &mut Cursor<'_>) -> Result<ArcRecord, RoutingError> {
         cost,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn decoders_never_panic_on_arbitrary_bytes(
+            payload in prop::collection::vec(any::<u8>(), 0..128),
+        ) {
+            let _ = decode_nodes(&payload);
+            let _ = decode_arcs(&payload);
+        }
+
+        #[test]
+        fn decode_nodes_and_arcs_round_trip(
+            nodes in prop::collection::vec((any::<u16>(), any::<u16>(), any::<i8>(), any::<i8>()), 1..=8),
+            arcs in prop::collection::vec(
+                (any::<u32>(), any::<u32>(), any::<u32>(), any::<u32>(), any::<u32>(), prop::bool::ANY, prop::bool::ANY),
+                1..=8,
+            ),
+            strength in any::<u16>(),
+        ) {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&(nodes.len() as u32).to_le_bytes());
+            for &(x, y, s0, s1) in &nodes {
+                buf.extend_from_slice(&x.to_le_bytes());
+                buf.extend_from_slice(&y.to_le_bytes());
+                buf.push(s0.to_le_bytes()[0]);
+                buf.push(s1.to_le_bytes()[0]);
+            }
+            let arc_offset = buf.len();
+            buf.extend_from_slice(&(arcs.len() as u32).to_le_bytes());
+            for &(tail, head, x1, c0, c1, k0, k1) in &arcs {
+                buf.extend_from_slice(&tail.to_le_bytes());
+                buf.extend_from_slice(&head.to_le_bytes());
+                buf.extend_from_slice(&x1.to_le_bytes());
+                buf.extend_from_slice(&c0.to_le_bytes());
+                buf.extend_from_slice(&c1.to_le_bytes());
+                let cost0 = COSTS[usize::from(k0)] as u16;
+                let cost1 = COSTS[usize::from(k1)] as u16;
+                buf.extend_from_slice(&cost0.to_le_bytes());
+                buf.extend_from_slice(&cost1.to_le_bytes());
+            }
+            buf.extend_from_slice(&strength.to_le_bytes());
+
+            let (supply, rest) = decode_nodes(&buf).expect("valid nodes");
+            prop_assert_eq!(supply.len(), nodes.len());
+            prop_assert_eq!(rest, &buf[arc_offset..]);
+            for (k, &(_, _, s0, s1)) in nodes.iter().enumerate() {
+                prop_assert_eq!(supply[k], [i64::from(s0), i64::from(s1)]);
+            }
+
+            let (got_arcs, got_strength) = decode_arcs(rest).expect("valid arcs");
+            prop_assert_eq!(got_arcs.len(), arcs.len());
+            prop_assert_eq!(got_strength, strength);
+            for (k, &(tail, head, x1, c0, c1, k0, k1)) in arcs.iter().enumerate() {
+                prop_assert_eq!(got_arcs[k].tail, tail);
+                prop_assert_eq!(got_arcs[k].head, head);
+                prop_assert_eq!(got_arcs[k].x1, x1);
+                prop_assert_eq!(got_arcs[k].chain, [c0, c1]);
+                prop_assert_eq!(got_arcs[k].cost, [COSTS[usize::from(k0)], COSTS[usize::from(k1)]]);
+            }
+        }
+    }
+}

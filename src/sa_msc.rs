@@ -237,6 +237,11 @@ impl MscState {
     pub(crate) fn spins_mut(&mut self) -> &mut [u64] {
         &mut self.spin
     }
+
+    /// Consume this state and return the owned per-node replica words.
+    pub(crate) fn into_spins(self) -> Vec<u64> {
+        self.spin
+    }
 }
 
 /// `d'`, the bond count including the field's ghost bond, for every node.

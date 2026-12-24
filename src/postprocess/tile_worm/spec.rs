@@ -192,3 +192,41 @@ impl TileSpec {
         set(self, x).ok_or_else(bad)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn tile_spec_parse_never_panics_on_arbitrary_text(
+            spec in "\\PC{0,128}",
+        ) {
+            let _ = TileSpec::parse(&spec);
+        }
+
+        #[test]
+        fn tile_spec_parse_accepts_valid_method_and_len(
+            use_desc in any::<bool>(),
+            len in MIN_LEN..=256usize,
+            b0 in 0.0f64..10.0,
+            b1 in 0.0f64..10.0,
+        ) {
+            let method = if use_desc { "desc" } else { "anneal" };
+            let text = format!("{method}:len={len},b0={b0:.4},b1={b1:.4}");
+            let parsed = TileSpec::parse(&text).expect("valid tile spec");
+            prop_assert_eq!(
+                parsed.method,
+                if use_desc { Method::Descent } else { Method::Anneal }
+            );
+            prop_assert_eq!(parsed.len, len);
+        }
+    }
+}

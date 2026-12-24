@@ -399,3 +399,40 @@ impl Kissat {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn parse_output_never_panics_on_arbitrary_text(
+            stdout in "\\PC{0,128}",
+            vars in 0usize..16,
+        ) {
+            let _ = parse_output(&stdout, vars);
+        }
+
+        #[test]
+        fn parse_output_round_trips_sat_assignments(
+            assignment in prop::collection::vec(any::<bool>(), 0..=16),
+        ) {
+            let mut text = String::from("c comment\ns SATISFIABLE\nv");
+            for (k, &val) in assignment.iter().enumerate() {
+                let lit = (k as i64) + 1;
+                let signed = if val { lit } else { -lit };
+                text.push_str(&format!(" {signed}"));
+            }
+            text.push_str(" 0\n");
+            let verdict = parse_output(&text, assignment.len()).expect("valid SAT output");
+            prop_assert_eq!(verdict, Verdict::Sat(assignment));
+        }
+    }
+}

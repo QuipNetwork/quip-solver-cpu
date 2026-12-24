@@ -82,6 +82,12 @@ pub(crate) const CONFIG_KEYS: &[&str] = &[
 
 impl SaScheduleConfig {
     /// Refuse invalid schedule names, non-finite values, and invalid ranges.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string if any of `knee_b0`, `knee_bk`,
+    /// `knee_b1`, or `knee_unit_milli` is non-finite or non-positive, or if
+    /// `knee_at` is non-finite or outside `(0.0, 1.0)`.
     pub fn validate(&self) -> Result<(), String> {
         for (name, value) in [
             ("knee_b0", self.knee_b0),
@@ -414,6 +420,11 @@ fn checkpoint(cancel: Option<(&CancelToken, Option<u64>)>) -> Result<(), SampleC
     Ok(())
 }
 
+enum Prepared {
+    Integer(Model),
+    Float(CpuGraph, Vec<f64>),
+}
+
 pub(crate) fn sample(
     graph: &IsingGraph,
     params: &SampleParams,
@@ -421,36 +432,37 @@ pub(crate) fn sample(
     cancel: Option<(&CancelToken, Option<u64>)>,
 ) -> Result<Vec<SamplerResult>, SampleCancelled> {
     checkpoint(cancel)?;
-    let model = Model::from_graph(graph);
-    let fallback = model.is_none().then(|| {
-        (
+    let prepared = match Model::from_graph(graph) {
+        Some(model) => Prepared::Integer(model),
+        None => Prepared::Float(
             CpuGraph::from_base(graph),
             config.wire_betas(params.num_sweeps),
-        )
-    });
+        ),
+    };
     let run = |read: usize| {
         checkpoint(cancel)?;
-        let spins = if let Some(m) = &model {
-            let seed = params
-                .seed
-                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                .wrapping_add((read as u64).wrapping_mul(7919).wrapping_add(1));
-            let mut a = Anneal::new(m, seed);
-            for k in 0..params.num_sweeps {
-                checkpoint(cancel)?;
-                a.set_beta(
-                    config.beta_at(k as f64 / params.num_sweeps.saturating_sub(1).max(1) as f64),
-                );
-                a.sweep();
+        let spins = match &prepared {
+            Prepared::Integer(m) => {
+                let seed = params
+                    .seed
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    .wrapping_add((read as u64).wrapping_mul(7919).wrapping_add(1));
+                let mut a = Anneal::new(m, seed);
+                for k in 0..params.num_sweeps {
+                    checkpoint(cancel)?;
+                    a.set_beta(
+                        config
+                            .beta_at(k as f64 / params.num_sweeps.saturating_sub(1).max(1) as f64),
+                    );
+                    a.sweep();
+                }
+                a.descend(cancel)?;
+                a.s
             }
-            a.descend(cancel)?;
-            a.s
-        } else {
-            let (cpu, betas) = fallback
-                .as_ref()
-                .expect("fallback exists without an integer model");
-            let mut rng = read_rng(params.seed, read);
-            anneal_one_read(cpu, betas, 1, &mut rng, cancel)?
+            Prepared::Float(cpu, betas) => {
+                let mut rng = read_rng(params.seed, read);
+                anneal_one_read(cpu, betas, 1, &mut rng, cancel)?
+            }
         };
         Ok(score(&spins, graph))
     };
@@ -482,15 +494,21 @@ mod tests {
 
     #[test]
     fn beta_matches_research_at_boundaries_and_midpoints() {
+        // Research defaults: b0=0.5, bk=1.5, b1=6.0, knee_at=0.1, unit_milli=1000.0.
         let a = SaScheduleConfig::default();
-        for f in [0.0, a.knee_at, 1.0, 0.05, 0.55] {
-            let b = if f < a.knee_at {
-                a.knee_b0 * (a.knee_bk / a.knee_b0).powf(f / a.knee_at)
-            } else {
-                a.knee_bk
-                    * (a.knee_b1 / a.knee_bk).powf((f - a.knee_at) / (1.0 - a.knee_at).max(1e-12))
-            };
-            assert_eq!(a.beta_at(f), b / a.knee_unit_milli);
+        let expected = [
+            (0.0, 0.5e-3),
+            (0.05, (0.5_f64 * 1.5).sqrt() / 1000.0),
+            (0.1, 1.5e-3),
+            (0.55, 3.0e-3),
+            (1.0, 6.0e-3),
+        ];
+        for (f, want) in expected {
+            let got = a.beta_at(f);
+            assert!(
+                (got - want).abs() <= 1e-15,
+                "f={f}: got {got}, expected {want}"
+            );
         }
     }
 
@@ -698,14 +716,19 @@ mod tests {
             "knee_unit_milli=inf",
             "knee_b0='bad'",
         ] {
-            assert!(cli.resolve(bad).is_err(), "{bad}");
+            let err = cli.resolve(bad).expect_err(bad);
+            assert!(!err.is_empty(), "{bad}");
         }
         let invalid_cli = SaScheduleConfig {
             knee_b0: -1.0,
             ..cli
         };
-        assert!(invalid_cli.resolve("").is_err());
-        assert!(invalid_cli.resolve("knee_b0=0.5").is_ok());
+        let err = invalid_cli.resolve("").expect_err("invalid knee_b0");
+        assert!(err.contains("knee_b0"), "unexpected error: {err}");
+        let resolved = invalid_cli
+            .resolve("knee_b0=0.5")
+            .expect("override fixes invalid knee_b0");
+        assert!((resolved.knee_b0 - 0.5).abs() < 1e-15);
     }
 
     #[tokio::test]

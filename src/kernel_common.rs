@@ -241,6 +241,166 @@ pub(crate) fn sit_out_from_draw(n: usize, draw: u64) -> usize {
     }
 }
 
+/// Per-read RNG seed derivation shared across annealing, Gibbs, SB, and tensor
+/// kernels so benchmarks can pair kernels on the same job and seed.
+///
+/// Seed `0` still diversifies across reads via `read_idx`.
+#[inline]
+pub(crate) const fn read_seed(base: u64, read_idx: usize) -> u64 {
+    base.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(read_idx as u64)
+        .wrapping_add(1)
+}
+
+/// Non-zero xorshift64 state substituted when a caller supplies seed `0`.
+pub(crate) const XORSHIFT64_ZERO_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Advance a 64-bit xorshift state with shifts `(13, 7, 17)` and return the new
+/// state.
+#[inline]
+pub(crate) fn xorshift64_next(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
 /// Marker returned when a cancel checkpoint fires mid-attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SampleCancelled;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params_with(
+        schedule: BetaSchedule,
+        num_sweeps: usize,
+        sweeps_per_beta: usize,
+        beta_range: Option<(f64, f64)>,
+    ) -> SampleParams {
+        SampleParams {
+            num_reads: 1,
+            num_sweeps,
+            sweeps_per_beta,
+            beta_range,
+            schedule,
+            seed: 0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cpu_graph_skips_self_loops_out_of_range_edges_and_defaults_short_j() {
+        let empty = CpuGraph::from_base(&IsingGraph::new(vec![], vec![1.0], vec![(0, 0)]));
+        assert_eq!(empty.num_nodes(), 0);
+        assert_eq!(empty.nbr_start, vec![0]);
+
+        let g = CpuGraph::from_base(&IsingGraph::new(
+            vec![0.5, -0.25, 1.0],
+            vec![9.0, 9.0, 9.0, 2.0],
+            vec![
+                (0, 0), // self-loop: skipped
+                (0, 3), // out-of-range v: skipped
+                (4, 1), // out-of-range u: skipped
+                (0, 1), // valid, j = 2.0
+                (1, 2), // valid, past end of j -> 0.0
+            ],
+        ));
+        assert_eq!(g.num_nodes(), 3);
+        assert!((g.bias(0) - 0.5).abs() < 1e-15);
+        assert_eq!(g.neighbors(0), (&[1u32][..], &[2.0][..]));
+        assert_eq!(g.neighbors(1), (&[0u32, 2u32][..], &[2.0, 0.0][..]));
+        assert_eq!(g.neighbors(2), (&[1u32][..], &[0.0][..]));
+    }
+
+    #[test]
+    fn effective_sweeps_per_beta_clamps_to_positive_budget() {
+        assert_eq!(effective_sweeps_per_beta(0, 0), 1);
+        assert_eq!(effective_sweeps_per_beta(0, 5), 5);
+        assert_eq!(effective_sweeps_per_beta(10, 0), 1);
+        assert_eq!(effective_sweeps_per_beta(10, 25), 10);
+        assert_eq!(effective_sweeps_per_beta(10, 4), 4);
+    }
+
+    #[test]
+    fn seeded_beta_schedule_uses_schedule_midpoint_and_clamps_cold_end() {
+        let g = IsingGraph::new(vec![1.0, -1.0], vec![1.0], vec![(0, 1)]);
+        let geom_params = params_with(BetaSchedule::Geometric, 4, 1, Some((1.0, 9.0)));
+        let geom = build_seeded_beta_schedule(&g, &geom_params, None);
+        assert_eq!(geom.len(), 4);
+        assert!((geom[0] - 3.0).abs() < 1e-12);
+        assert!((geom[3] - 9.0).abs() < 1e-12);
+
+        let lin_params = params_with(BetaSchedule::Linear, 4, 1, Some((1.0, 9.0)));
+        let lin = build_seeded_beta_schedule(&g, &lin_params, None);
+        assert_eq!(lin.len(), 4);
+        assert!((lin[0] - 5.0).abs() < 1e-12);
+        assert!((lin[3] - 9.0).abs() < 1e-12);
+
+        // start_beta > cold clamps cold up to start so the ladder never runs backwards.
+        let clamped = build_seeded_beta_schedule(&g, &lin_params, Some(12.0));
+        assert!(clamped.iter().all(|&b| (b - 12.0).abs() < 1e-12));
+    }
+
+    #[test]
+    fn effective_field_and_apply_field_delta_stay_consistent() {
+        let g = CpuGraph::from_base(&IsingGraph::new(
+            vec![0.5, -1.0, 0.25],
+            vec![2.0, -3.0],
+            vec![(0, 1), (1, 2)],
+        ));
+        let mut spins = vec![1i8, -1, 1];
+        let mut heff: Vec<f64> = (0..3).map(|i| effective_field(i, &spins, &g)).collect();
+        assert!((heff[0] - (0.5 - 2.0)).abs() < 1e-15);
+        assert!((heff[1] - (-1.0 + 2.0 - 3.0)).abs() < 1e-15);
+        assert!((heff[2] - (0.25 + 3.0)).abs() < 1e-15);
+
+        // Flip node 1 from -1 to +1 (ds = +2.0).
+        spins[1] = 1;
+        apply_field_delta(&g, &mut heff, 1, 2.0);
+        for (i, &cached) in heff.iter().enumerate() {
+            let direct = effective_field(i, &spins, &g);
+            assert!((cached - direct).abs() < 1e-15);
+        }
+    }
+
+    #[test]
+    fn around_splits_range_and_handles_no_sit_out() {
+        assert_eq!(around(5, 2), (0..2, 3..5));
+        assert_eq!(around(5, 0), (0..0, 1..5));
+        assert_eq!(around(5, 4), (0..4, 5..5));
+        let (first, second) = around(5, NO_SIT_OUT);
+        assert_eq!(first, 0..5);
+        assert!(second.is_empty());
+        let (first, second) = around(0, NO_SIT_OUT);
+        assert!(first.is_empty());
+        assert!(second.is_empty());
+    }
+
+    #[test]
+    fn sit_out_from_draw_handles_small_n_and_extremes() {
+        assert_eq!(sit_out_from_draw(0, 12345), NO_SIT_OUT);
+        assert_eq!(sit_out_from_draw(1, 12345), NO_SIT_OUT);
+        assert_eq!(sit_out_from_draw(2, 0), 0);
+        assert_eq!(sit_out_from_draw(2, u64::MAX), 1);
+        assert_eq!(sit_out_from_draw(10, 0), 0);
+        assert_eq!(sit_out_from_draw(10, u64::MAX), 9);
+    }
+
+    #[test]
+    fn read_seed_diversifies_zero_base_and_xorshift64_matches_known_step() {
+        assert_eq!(read_seed(0, 0), 1);
+        assert_eq!(read_seed(0, 1), 2);
+        assert_ne!(read_seed(7, 0), read_seed(7, 1));
+
+        let mut state = XORSHIFT64_ZERO_SEED;
+        let first = xorshift64_next(&mut state);
+        assert_eq!(first, state);
+        let mut expected = XORSHIFT64_ZERO_SEED;
+        expected ^= expected << 13;
+        expected ^= expected >> 7;
+        expected ^= expected << 17;
+        assert_eq!(first, expected);
+    }
+}

@@ -158,22 +158,20 @@ fn anneal(
             let (u, v) = (u as usize, v as usize);
             let t = (eta * j).tanh();
             let mut lam = std::mem::take(&mut lambdas[e]);
-            let env = |node: usize| -> Vec<Vec<f64>> {
+            let env = |node: usize| -> Vec<&[f64]> {
                 net.adj[node]
                     .iter()
                     .map(|&(be, _)| {
                         if be as usize == e {
-                            Vec::new()
+                            &[][..]
                         } else {
-                            lambdas[be as usize].clone()
+                            lambdas[be as usize].as_slice()
                         }
                     })
                     .collect()
             };
             let env_u = env(u);
             let env_v = env(v);
-            let env_u_refs: Vec<&[f64]> = env_u.iter().map(Vec::as_slice).collect();
-            let env_v_refs: Vec<&[f64]> = env_v.iter().map(Vec::as_slice).collect();
             let bu = net.adj[u]
                 .iter()
                 .position(|&(be, _)| be as usize == e)
@@ -183,7 +181,7 @@ fn anneal(
                 .position(|&(be, _)| be as usize == e)
                 .unwrap_or(0);
             let (tu, tv) = two_mut(&mut tensors, u, v);
-            apply_zz(tu, tv, bu, bv, t, &mut lam, &env_u_refs, &env_v_refs, chi);
+            apply_zz(tu, tv, bu, bv, t, &mut lam, &env_u, &env_v, chi);
             lambdas[e] = lam;
         }
         for t in &mut tensors {
@@ -240,11 +238,7 @@ pub fn sample_ising_flatiron(
     (0..num_reads)
         .map(|read_idx| {
             // Identical per-read seed derivation to the SA and MPS kernels.
-            let seed = params
-                .seed
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                .wrapping_add(read_idx as u64)
-                .wrapping_add(1);
+            let seed = crate::kernel_common::read_seed(params.seed, read_idx);
             let mut rng = SmallRng::seed_from_u64(seed);
             let mut spins = sampling.clone().sample_one(&net, &mut rng);
             polish_from(&mut spins, &cpu, polish_sweeps);

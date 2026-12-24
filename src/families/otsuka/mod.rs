@@ -199,7 +199,7 @@ pub fn anneal_population(
             let picks = resample(&energy, beta - last_beta, &mut rng);
             let states: Vec<Vec<i8>> = picks.iter().map(|&i| chains[i].spins().to_vec()).collect();
             for (chain, state) in chains.iter_mut().zip(&states) {
-                chain.reset(state).expect("a state of the same graph");
+                chain.copy_spins(state);
             }
             energy = picks.iter().map(|&i| energy[i]).collect();
             best = picks.iter().map(|&i| best[i].clone()).collect();

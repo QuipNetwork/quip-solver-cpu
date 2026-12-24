@@ -8,9 +8,7 @@ use quip_solver_core::CancelToken;
 use super::super::greedy::Ising;
 use super::tables::TileTables;
 use super::WormStats;
-
-/// The xorshift64 state for a zero seed.
-const ZERO_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+use crate::kernel_common::{xorshift64_next, XORSHIFT64_ZERO_SEED};
 
 /// The clock of one worm run, read once per block of 64 worms.
 #[derive(Clone, Copy, Debug)]
@@ -177,7 +175,11 @@ impl<'a> Ctx<'a> {
             stack: Vec::with_capacity(8 * spec.max_len + 64),
             stack_cap: 8 * spec.max_len + 64,
             max_len: spec.max_len,
-            rng: if seed == 0 { ZERO_SEED } else { seed },
+            rng: if seed == 0 {
+                XORSHIFT64_ZERO_SEED
+            } else {
+                seed
+            },
         }
     }
 }
@@ -185,10 +187,7 @@ impl<'a> Ctx<'a> {
 impl Ctx<'_> {
     /// The source's xorshift64.
     pub(super) fn xs64(&mut self) -> u64 {
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        self.rng
+        xorshift64_next(&mut self.rng)
     }
 
     /// A 53-bit uniform draw in [0, 1).
@@ -375,6 +374,7 @@ impl Ctx<'_> {
 }
 
 /// One excited tile visit during a worm leg.
+#[derive(Clone, Copy)]
 struct TileHit {
     t: usize,
     idx: usize,

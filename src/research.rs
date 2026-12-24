@@ -303,6 +303,25 @@ fn validate_seeds(
 /// [`ResearchError::SeededScalarUnsupported`] for a seeded scalar request;
 /// [`ResearchError::MemoryLimit`] from the 8 GiB memory cap;
 /// [`ResearchError::Cancelled`] when `cancel` fires.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use quip_solver_cpu::{sample_research, IsingGraph, ResearchKernel, SampleParams};
+///
+/// let graph = IsingGraph::new(vec![0.0, 0.0], vec![-1.0], vec![(0, 1)]);
+/// let params = SampleParams {
+///     num_reads: 4,
+///     num_sweeps: 16,
+///     seed: 1,
+///     ..Default::default()
+/// };
+/// let out = sample_research(&graph, &params, ResearchKernel::Msa, None, None)?;
+/// assert_eq!(out.spins.len(), 4);
+/// # Ok(())
+/// # }
+/// ```
 pub fn sample_research(
     graph: &IsingGraph,
     params: &SampleParams,
@@ -788,14 +807,15 @@ mod tests {
             .expect_err("refused");
         assert!(is_unsupported_unit(&err), "{err:?}");
         // The float kernel has no degree limit.
-        assert!(sample_research(
+        let out = sample_research(
             &star,
             &params(4, 8, 1),
             ResearchKernel::FloatMsa,
             None,
-            None
+            None,
         )
-        .is_ok());
+        .expect("float kernel accepts high-degree star");
+        assert_eq!(out.spins.len(), 4);
     }
 
     #[test]

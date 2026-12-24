@@ -919,7 +919,9 @@ mod tests {
         let err = sample_float_msa(&graph, &params(4, 16, 1), None, Some((&token, Some(7))))
             .expect_err("cancelled");
         assert_eq!(err, FloatMsaError::Cancelled);
-        assert!(sample_float_msa(&graph, &params(4, 16, 1), None, Some((&token, Some(8)))).is_ok());
+        let out = sample_float_msa(&graph, &params(4, 16, 1), None, Some((&token, Some(8))))
+            .expect("newer generation should run");
+        assert_eq!(out.energies.len(), 4);
     }
 
     #[test]
@@ -1007,7 +1009,7 @@ mod tests {
 
     #[test]
     fn edge_heavy_workspace_is_refused_from_counts() {
-        assert!(check_workspace(2_000_000, 0, 3136).is_ok());
+        check_workspace(2_000_000, 0, 3136).expect("within workspace cap");
         assert!(matches!(
             check_workspace(2_000_000, 67_108_864, 3136),
             Err(FloatMsaError::MemoryLimit { needed, cap })

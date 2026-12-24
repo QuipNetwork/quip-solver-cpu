@@ -458,3 +458,83 @@ fn parse_lattice(
     let lattice = SquareLattice::new(side, Boundary::Open).map_err(|_| TaskError::Params)?;
     Ok((mode, lattice))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn parsers_never_panic_on_arbitrary_bytes(
+            payload in prop::collection::vec(any::<u8>(), 0..128),
+            side in 0u16..8,
+            links in 0usize..16,
+            nodes in 0usize..16,
+        ) {
+            let _ = parse_charges(&payload, side);
+            let _ = parse_incidence(&payload, links, nodes);
+            let _ = parse_link_costs(&payload, links);
+        }
+
+        #[test]
+        fn parse_charges_round_trips_valid_payloads(
+            side in 1u16..=5,
+            raw in prop::collection::vec(any::<i8>(), 36),
+        ) {
+            let count = (usize::from(side) + 1) * (usize::from(side) + 1);
+            let mut payload = Vec::with_capacity(2 + count);
+            payload.extend_from_slice(&side.to_le_bytes());
+            for &b in &raw[..count] {
+                payload.push(b.to_le_bytes()[0]);
+            }
+            let parsed = parse_charges(&payload, side).expect("valid charges payload");
+            prop_assert_eq!(parsed.len(), count);
+            for (&b, got) in raw[..count].iter().zip(&parsed) {
+                let want = (b != FREE_LABEL).then_some(b);
+                prop_assert_eq!(*got, want);
+            }
+        }
+
+        #[test]
+        fn parse_incidence_and_link_costs_round_trip(
+            c0 in any::<u16>(),
+            r0 in any::<u16>(),
+            links in 1usize..=12,
+            weight in any::<u64>(),
+            bits in prop::collection::vec((any::<bool>(), any::<u32>()), 12),
+        ) {
+            let mut inc = Vec::with_capacity(4 + 4 * links);
+            inc.extend_from_slice(&c0.to_le_bytes());
+            inc.extend_from_slice(&r0.to_le_bytes());
+            for pos in (0..links as u32).rev() {
+                inc.extend_from_slice(&pos.to_le_bytes());
+            }
+            let got_inc = parse_incidence(&inc, links, links).expect("valid incidence");
+            prop_assert_eq!(got_inc.c0, c0);
+            prop_assert_eq!(got_inc.r0, r0);
+            prop_assert_eq!(got_inc.positions.len(), links);
+
+            let mut flow = Vec::with_capacity(8 + 5 * links);
+            flow.extend_from_slice(&weight.to_le_bytes());
+            for &(sign, cost) in &bits[..links] {
+                let target: i8 = if sign { 1 } else { -1 };
+                flow.push(target.to_le_bytes()[0]);
+                flow.extend_from_slice(&cost.to_le_bytes());
+            }
+            let got_costs = parse_link_costs(&flow, links).expect("valid link costs");
+            prop_assert_eq!(got_costs.targets.len(), links);
+            prop_assert_eq!(got_costs.costs.len(), links);
+            for (k, &(sign, cost)) in bits[..links].iter().enumerate() {
+                prop_assert_eq!(got_costs.targets[k], if sign { 1 } else { -1 });
+                prop_assert_eq!(got_costs.costs[k], cost);
+            }
+        }
+    }
+}

@@ -170,14 +170,14 @@ fn collect_gadgets(nodes: usize, arcs: &[ArcMap]) -> Vec<Vec<u32>> {
 
 fn gadget_members(
     g: &[u32],
-    spin_chain: &BTreeMap<u32, &Vec<u32>>,
+    spin_chain: &BTreeMap<u32, &[u32]>,
     want_pairs: bool,
     pair_units: &mut BTreeSet<Vec<u32>>,
 ) -> Vec<Vec<u32>> {
     let mut atoms: Vec<Vec<u32>> = Vec::new();
     let mut seen: BTreeSet<Vec<u32>> = BTreeSet::new();
     for &x in g {
-        let unit = spin_chain.get(&x).map_or_else(|| vec![x], |c| (*c).clone());
+        let unit = spin_chain.get(&x).map_or_else(|| vec![x], |c| c.to_vec());
         if seen.insert(unit.clone()) {
             atoms.push(unit);
         }
@@ -214,10 +214,10 @@ fn build_units(n: usize, arcs: &[ArcMap], gadgets: &[Vec<u32>]) -> BuiltUnits {
         .collect();
     // The atoms of a gadget are its spins that sit in no chain, and the
     // chains that touch it.
-    let mut spin_chain: BTreeMap<u32, &Vec<u32>> = BTreeMap::new();
+    let mut spin_chain: BTreeMap<u32, &[u32]> = BTreeMap::new();
     for chain in &chains {
         for &x in chain {
-            spin_chain.insert(x, chain);
+            spin_chain.insert(x, chain.as_slice());
         }
     }
     let mut units: BTreeSet<Vec<u32>> = (0..n)
@@ -247,16 +247,16 @@ fn build_gadget_csr(
     ordered: &[Vec<u32>],
     gadget_units: &[Vec<Vec<u32>>],
 ) -> (Vec<usize>, Vec<u32>) {
-    let index: BTreeMap<&Vec<u32>, u32> = ordered
+    let index: BTreeMap<&[u32], u32> = ordered
         .iter()
         .enumerate()
-        .map(|(k, u)| (u, u32::try_from(k).unwrap_or(u32::MAX)))
+        .map(|(k, u)| (u.as_slice(), u32::try_from(k).unwrap_or(u32::MAX)))
         .collect();
     let mut links: BTreeSet<(u32, u32)> = BTreeSet::new();
     for members in gadget_units {
         let ids: BTreeSet<u32> = members
             .iter()
-            .filter_map(|u| index.get(u).copied())
+            .filter_map(|u| index.get(u.as_slice()).copied())
             .collect();
         if ids.len() < 2 {
             continue;
@@ -354,4 +354,50 @@ pub fn is_feasible(defects: &RoutingDefects) -> bool {
     defects.capacity_conflicts == 0
         && defects.conservation_violations == 0
         && defects.broken_chains == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn parse_arc_never_panics_on_arbitrary_bytes(
+            payload in prop::collection::vec(any::<u8>(), 0..64),
+            at in 0usize..64,
+            arc in 0usize..8,
+            nodes in 0usize..16,
+        ) {
+            let _ = parse_arc(&payload, at, arc, nodes);
+        }
+
+        #[test]
+        fn parse_arc_round_trips_valid_record(
+            nodes in 1usize..=64,
+            tail_raw in 0usize..64,
+            head_raw in 0usize..64,
+            x1 in any::<u32>(),
+            c0 in any::<u32>(),
+            c1 in any::<u32>(),
+        ) {
+            let tail = (tail_raw % nodes) as u32;
+            let head = (head_raw % nodes) as u32;
+            let mut payload = Vec::with_capacity(20);
+            for word in [tail, head, x1, c0, c1] {
+                payload.extend_from_slice(&word.to_le_bytes());
+            }
+            let got = parse_arc(&payload, 0, 0, nodes).expect("valid arc record");
+            prop_assert_eq!(got.tail, tail);
+            prop_assert_eq!(got.head, head);
+            prop_assert_eq!(got.x1, x1);
+            prop_assert_eq!(got.chain, [c0, c1]);
+        }
+    }
 }

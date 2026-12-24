@@ -91,9 +91,6 @@ pub const ROUNDS: usize = 10;
 /// selected `ice-tiles` contract.
 const ZERO_BUDGET_PER_LINK: u64 = 4;
 
-/// The xorshift64 state for a zero seed, as in the research `greedy.c`.
-const ZERO_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
-
 /// The score of one orientation. The order is the order of the instance
 /// energy: first the label gaps, then the objective.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]

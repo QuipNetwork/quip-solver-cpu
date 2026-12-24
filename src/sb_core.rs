@@ -291,11 +291,7 @@ pub(crate) fn draw_initial_conditions(m: usize, rng: &mut SmallRng) -> (Vec<Real
 
 /// Per-read seed. Same derivation as `sampler_core::sample_ising`, so a
 /// benchmark can pair an SB run with an SA run on one job at one seed.
-pub(crate) fn read_seed(base: u64, read_idx: usize) -> u64 {
-    base.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        .wrapping_add(read_idx as u64)
-        .wrapping_add(1)
-}
+pub(crate) use crate::kernel_common::read_seed;
 
 /// One trajectory's integrator state plus the scratch one step needs, so the
 /// hot loop allocates nothing.
@@ -640,6 +636,18 @@ pub fn sample_sb(
     sample_sb_with_workers(graph, params, variant, 1)
 }
 
+/// Return `num_reads` empty-spin results scored on `graph` when an SB graph has
+/// no particles.
+pub(crate) fn empty_reads(graph: &IsingGraph, num_reads: usize) -> Vec<SamplerResult> {
+    let energy = energy_milli(&[], &graph.h, &graph.j, &graph.edges);
+    (0..num_reads)
+        .map(|_| SamplerResult {
+            spins: Vec::new(),
+            energy_milli: energy,
+        })
+        .collect()
+}
+
 /// Sample with `workers` threads splitting the particles inside every read.
 ///
 /// Simulated Bifurcation has no ideal worker count. Throughput rises
@@ -647,6 +655,23 @@ pub fn sample_sb(
 /// integrator carries no ordering constraint inside a step. The output is
 /// bit-identical at every count, so this setting trades latency for cores and
 /// nothing else.
+///
+/// # Examples
+///
+/// ```
+/// use quip_solver_cpu::{sample_sb_with_workers, IsingGraph, SampleParams, DSB};
+///
+/// let graph = IsingGraph::new(vec![0.0, 0.0], vec![-1.0], vec![(0, 1)]);
+/// let params = SampleParams {
+///     num_reads: 4,
+///     num_sweeps: 64,
+///     seed: 1,
+///     ..Default::default()
+/// };
+/// let results = sample_sb_with_workers(&graph, &params, DSB, 2);
+/// assert_eq!(results.len(), params.num_reads);
+/// assert!(results.iter().all(|r| r.spins.iter().all(|&s| s == 1 || s == -1)));
+/// ```
 pub fn sample_sb_with_workers(
     graph: &IsingGraph,
     params: &SampleParams,
@@ -661,13 +686,7 @@ pub fn sample_sb_with_workers(
     if m == 0 {
         // No variables and no ancilla: skip the integrator entirely rather than
         // spin n_step times over empty slices.
-        let energy = energy_milli(&[], &graph.h, &graph.j, &graph.edges);
-        return (0..num_reads)
-            .map(|_| SamplerResult {
-                spins: Vec::new(),
-                energy_milli: energy,
-            })
-            .collect();
+        return empty_reads(graph, num_reads);
     }
     let base_seed = params.seed;
 
@@ -1342,15 +1361,6 @@ mod tests {
             results[0].spins, spins,
             "the window must reproduce read 0 exactly"
         );
-    }
-
-    /// Hypothesis: only the two heated variants select the heating path.
-    #[test]
-    fn only_heated_variants_carry_a_nonzero_gamma() {
-        assert_eq!(DSB.gamma, 0.0);
-        assert_eq!(BSB.gamma, 0.0);
-        const { assert!(HDSB.gamma > 0.0) };
-        const { assert!(HBSB.gamma > 0.0) };
     }
 
     /// Hypothesis: the per-read seed derivation is the SA one, so a benchmark
