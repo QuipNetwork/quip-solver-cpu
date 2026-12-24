@@ -144,6 +144,127 @@ fn convert(value: u32, bound: usize, what: &str) -> Result<usize, RoutingError> 
     }
 }
 
+/// Whether a field, cost, or coupling fits the `i32` milli wire range.
+fn in_milli(v: i64) -> bool {
+    v.unsigned_abs() <= MAX_MILLI.unsigned_abs()
+}
+
+/// Check the spin, node, and arc counts, and that the arc arrays agree.
+fn check_counts(
+    n: usize,
+    supply: &[[i64; 2]],
+    arcs: &[(u32, u32)],
+    spin1: &[u32],
+    chain2: &[[u32; 2]],
+    cost: &[[i64; 2]],
+) -> Result<(), RoutingError> {
+    let m = arcs.len();
+    if n == 0 || n > MAX_SPINS {
+        return Err(invalid(format!("{n} spins is outside 1..={MAX_SPINS}")));
+    }
+    if m == 0 || m > MAX_ARCS || supply.is_empty() || supply.len() > MAX_SPINS {
+        return Err(invalid("the node or arc count is outside its bounds"));
+    }
+    if spin1.len() != m || chain2.len() != m || cost.len() != m {
+        return Err(invalid("the arc arrays differ in length"));
+    }
+    Ok(())
+}
+
+/// Check the field and cost magnitudes, then the supplies.
+fn check_values(h: &[i64], supply: &[[i64; 2]], cost: &[[i64; 2]]) -> Result<(), RoutingError> {
+    if !h.iter().all(|&v| in_milli(v)) || !cost.iter().flatten().all(|&v| in_milli(v)) {
+        return Err(invalid("a field or cost is beyond the milli range"));
+    }
+    if !supply.iter().flatten().all(|&b| (-1..=1).contains(&b)) {
+        return Err(invalid("a supply is not -1, 0, or 1"));
+    }
+    Ok(())
+}
+
+/// The nonzero couplings with indexed ends, and the adjacency of each spin.
+type Couplings = (Vec<(usize, usize, i64)>, Vec<Vec<(usize, i64)>>);
+
+/// Check every coupling and keep the nonzero ones, in order.
+fn build_couplings(edges: &[(u32, u32, i64)], n: usize) -> Result<Couplings, RoutingError> {
+    let mut kept = Vec::with_capacity(edges.len());
+    let mut adj = vec![Vec::new(); n];
+    for &(u, v, w) in edges {
+        let (u, v) = (
+            convert(u, n, "a coupling end")?,
+            convert(v, n, "a coupling end")?,
+        );
+        if u == v {
+            return Err(invalid("a coupling joins a spin to itself"));
+        }
+        if !in_milli(w) {
+            return Err(invalid("a coupling is beyond the milli range"));
+        }
+        if w != 0 {
+            kept.push((u, v, w));
+            adj[u].push((v, w));
+            adj[v].push((u, w));
+        }
+    }
+    Ok((kept, adj))
+}
+
+/// The indexed arc ends, commodity 1 spins, and commodity 2 chains.
+type ArcTables = (Vec<(usize, usize)>, Vec<usize>, Vec<[usize; 2]>);
+
+/// Claims each spin for at most one arc.
+struct SpinClaims(Vec<bool>);
+
+impl SpinClaims {
+    fn take(&mut self, spin: usize) -> Result<usize, RoutingError> {
+        if std::mem::replace(&mut self.0[spin], true) {
+            Err(invalid(format!("spin {spin} belongs to two arcs")))
+        } else {
+            Ok(spin)
+        }
+    }
+
+    fn convert(&mut self, value: u32, what: &str) -> Result<usize, RoutingError> {
+        let spin = convert(value, self.0.len(), what)?;
+        self.take(spin)
+    }
+}
+
+/// The indexed ends of one arc, which must differ.
+fn arc_ends(arc: (u32, u32), nodes: usize) -> Result<(usize, usize), RoutingError> {
+    let (tail, head) = (
+        convert(arc.0, nodes, "an arc end")?,
+        convert(arc.1, nodes, "an arc end")?,
+    );
+    if tail == head {
+        return Err(invalid("an arc joins a node to itself"));
+    }
+    Ok((tail, head))
+}
+
+/// Check every arc and build the index tables. No spin may serve two arcs.
+fn build_arcs(
+    arcs: &[(u32, u32)],
+    spin1: &[u32],
+    chain2: &[[u32; 2]],
+    nodes: usize,
+    n: usize,
+) -> Result<ArcTables, RoutingError> {
+    let m = arcs.len();
+    let mut claims = SpinClaims(vec![false; n]);
+    let mut arc_nodes = Vec::with_capacity(m);
+    let mut s1 = Vec::with_capacity(m);
+    let mut ch = Vec::with_capacity(m);
+    for a in 0..m {
+        arc_nodes.push(arc_ends(arcs[a], nodes)?);
+        s1.push(claims.convert(spin1[a], "a commodity 1 spin")?);
+        let [c0, c1] = chain2[a];
+        let first = claims.convert(c0, "a chain spin")?;
+        ch.push([first, claims.convert(c1, "a chain spin")?]);
+    }
+    Ok((arc_nodes, s1, ch))
+}
+
 impl Routing {
     /// Check `parts` against every bound and build the model.
     ///
@@ -162,71 +283,10 @@ impl Routing {
             cost,
         } = parts;
         let n = h.len();
-        let m = arcs.len();
-        if n == 0 || n > MAX_SPINS {
-            return Err(invalid(format!("{n} spins is outside 1..={MAX_SPINS}")));
-        }
-        if m == 0 || m > MAX_ARCS || supply.is_empty() || supply.len() > MAX_SPINS {
-            return Err(invalid("the node or arc count is outside its bounds"));
-        }
-        if spin1.len() != m || chain2.len() != m || cost.len() != m {
-            return Err(invalid("the arc arrays differ in length"));
-        }
-        let magnitude = |v: i64| v.unsigned_abs() <= MAX_MILLI.unsigned_abs();
-        if !h.iter().all(|&v| magnitude(v)) || !cost.iter().flatten().all(|&v| magnitude(v)) {
-            return Err(invalid("a field or cost is beyond the milli range"));
-        }
-        if !supply.iter().flatten().all(|&b| (-1..=1).contains(&b)) {
-            return Err(invalid("a supply is not -1, 0, or 1"));
-        }
-        let nodes = supply.len();
-        let mut kept = Vec::with_capacity(edges.len());
-        let mut adj = vec![Vec::new(); n];
-        for &(u, v, w) in &edges {
-            let (u, v) = (
-                convert(u, n, "a coupling end")?,
-                convert(v, n, "a coupling end")?,
-            );
-            if u == v {
-                return Err(invalid("a coupling joins a spin to itself"));
-            }
-            if !magnitude(w) {
-                return Err(invalid("a coupling is beyond the milli range"));
-            }
-            if w != 0 {
-                kept.push((u, v, w));
-                adj[u].push((v, w));
-                adj[v].push((u, w));
-            }
-        }
-        let mut used = vec![false; n];
-        let mut take = |spin: usize| -> Result<usize, RoutingError> {
-            if std::mem::replace(&mut used[spin], true) {
-                Err(invalid(format!("spin {spin} belongs to two arcs")))
-            } else {
-                Ok(spin)
-            }
-        };
-        let mut arc_nodes = Vec::with_capacity(m);
-        let mut s1 = Vec::with_capacity(m);
-        let mut ch = Vec::with_capacity(m);
-        for a in 0..m {
-            let (tail, head) = arcs[a];
-            let (tail, head) = (
-                convert(tail, nodes, "an arc end")?,
-                convert(head, nodes, "an arc end")?,
-            );
-            if tail == head {
-                return Err(invalid("an arc joins a node to itself"));
-            }
-            arc_nodes.push((tail, head));
-            s1.push(take(convert(spin1[a], n, "a commodity 1 spin")?)?);
-            let [c0, c1] = chain2[a];
-            ch.push([
-                take(convert(c0, n, "a chain spin")?)?,
-                take(convert(c1, n, "a chain spin")?)?,
-            ]);
-        }
+        check_counts(n, &supply, &arcs, &spin1, &chain2, &cost)?;
+        check_values(&h, &supply, &cost)?;
+        let (kept, adj) = build_couplings(&edges, n)?;
+        let (arc_nodes, s1, ch) = build_arcs(&arcs, &spin1, &chain2, supply.len(), n)?;
         Ok(Self {
             n,
             h,
@@ -473,7 +533,29 @@ impl Flow {
     /// cancel token is checked before each shortest path.
     fn solve(&mut self, cancel: Guard<'_>) -> Result<(), RoutingError> {
         let nn = self.out.len();
-        let mut excess = vec![0i64; nn];
+        let mut excess = self.saturate_negative();
+        let mut pot = vec![0i64; nn];
+        let mut dist = vec![i64::MAX; nn];
+        let mut prev = vec![usize::MAX; nn];
+        while excess.iter().any(|&x| x > 0) {
+            check(cancel)?;
+            let target = self
+                .shortest_path(&excess, &pot, &mut dist, &mut prev)
+                .ok_or(RoutingError::NoPath)?;
+            let dt = dist[target];
+            for v in 0..nn {
+                pot[v] += dist[v].min(dt);
+            }
+            let source = self.augment(&prev, target);
+            excess[source] -= 1;
+            excess[target] += 1;
+        }
+        Ok(())
+    }
+
+    /// Saturate every negative arc and return the node excesses it leaves.
+    fn saturate_negative(&mut self) -> Vec<i64> {
+        let mut excess = vec![0i64; self.out.len()];
         for k in (0..self.head.len()).step_by(2) {
             if self.cost[k] < 0 {
                 self.cap[k] = 0;
@@ -482,60 +564,60 @@ impl Flow {
                 excess[self.head[k + 1]] -= 1;
             }
         }
-        let mut pot = vec![0i64; nn];
-        let mut dist = vec![i64::MAX; nn];
-        let mut prev = vec![usize::MAX; nn];
-        while excess.iter().any(|&x| x > 0) {
-            check(cancel)?;
-            dist.fill(i64::MAX);
-            prev.fill(usize::MAX);
-            let mut heap = BinaryHeap::new();
-            for v in 0..nn {
-                if excess[v] > 0 {
-                    dist[v] = 0;
-                    heap.push(Reverse((0i64, v)));
-                }
+        excess
+    }
+
+    /// Dijkstra on reduced costs from every excess node. Returns the first
+    /// deficit node it settles, or `None` when no deficit node is reachable.
+    fn shortest_path(
+        &self,
+        excess: &[i64],
+        pot: &[i64],
+        dist: &mut [i64],
+        prev: &mut [usize],
+    ) -> Option<usize> {
+        dist.fill(i64::MAX);
+        prev.fill(usize::MAX);
+        let mut heap = BinaryHeap::new();
+        for (v, &x) in excess.iter().enumerate() {
+            if x > 0 {
+                dist[v] = 0;
+                heap.push(Reverse((0i64, v)));
             }
-            let mut target = usize::MAX;
-            while let Some(Reverse((d, u))) = heap.pop() {
-                if d > dist[u] {
+        }
+        while let Some(Reverse((d, u))) = heap.pop() {
+            if d > dist[u] {
+                continue;
+            }
+            if excess[u] < 0 {
+                return Some(u);
+            }
+            for &k in &self.out[u] {
+                if self.cap[k] == 0 {
                     continue;
                 }
-                if excess[u] < 0 {
-                    target = u;
-                    break;
-                }
-                for &k in &self.out[u] {
-                    if self.cap[k] == 0 {
-                        continue;
-                    }
-                    let v = self.head[k];
-                    let nd = d + self.cost[k] + pot[u] - pot[v];
-                    if nd < dist[v] {
-                        dist[v] = nd;
-                        prev[v] = k;
-                        heap.push(Reverse((nd, v)));
-                    }
+                let v = self.head[k];
+                let nd = d + self.cost[k] + pot[u] - pot[v];
+                if nd < dist[v] {
+                    dist[v] = nd;
+                    prev[v] = k;
+                    heap.push(Reverse((nd, v)));
                 }
             }
-            if target == usize::MAX {
-                return Err(RoutingError::NoPath);
-            }
-            let dt = dist[target];
-            for v in 0..nn {
-                pot[v] += dist[v].min(dt);
-            }
-            let mut v = target;
-            while prev[v] != usize::MAX {
-                let k = prev[v];
-                self.cap[k] -= 1;
-                self.cap[k ^ 1] += 1;
-                v = self.head[k ^ 1];
-            }
-            excess[v] -= 1;
-            excess[target] += 1;
         }
-        Ok(())
+        None
+    }
+
+    /// Push one unit back along `prev` from `target`. Returns the source.
+    fn augment(&mut self, prev: &[usize], target: usize) -> usize {
+        let mut v = target;
+        while prev[v] != usize::MAX {
+            let k = prev[v];
+            self.cap[k] -= 1;
+            self.cap[k ^ 1] += 1;
+            v = self.head[k ^ 1];
+        }
+        v
     }
 }
 
@@ -625,22 +707,27 @@ fn decode_arcs(rest: &[u8]) -> Result<(Vec<ArcRecord>, u16), RoutingError> {
     }
     let mut arcs = Vec::with_capacity(count);
     for _ in 0..count {
-        let tail = cursor.u32()?;
-        let head = cursor.u32()?;
-        let x1 = cursor.u32()?;
-        let chain = [cursor.u32()?, cursor.u32()?];
-        let cost = [i64::from(cursor.u16()?), i64::from(cursor.u16()?)];
-        if !cost.iter().all(|c| COSTS.contains(c)) {
-            return Err(invalid("an arc cost is not one the family draws"));
-        }
-        arcs.push(ArcRecord {
-            tail,
-            head,
-            x1,
-            chain,
-            cost,
-        });
+        arcs.push(arc_record(&mut cursor)?);
     }
     let strength = cursor.u16()?;
     Ok((arcs, strength))
+}
+
+/// One arc record. Its two costs must be ones the family draws.
+fn arc_record(cursor: &mut Cursor<'_>) -> Result<ArcRecord, RoutingError> {
+    let tail = cursor.u32()?;
+    let head = cursor.u32()?;
+    let x1 = cursor.u32()?;
+    let chain = [cursor.u32()?, cursor.u32()?];
+    let cost = [i64::from(cursor.u16()?), i64::from(cursor.u16()?)];
+    if !cost.iter().all(|c| COSTS.contains(c)) {
+        return Err(invalid("an arc cost is not one the family draws"));
+    }
+    Ok(ArcRecord {
+        tail,
+        head,
+        x1,
+        chain,
+        cost,
+    })
 }
