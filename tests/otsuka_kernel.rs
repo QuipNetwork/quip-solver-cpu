@@ -432,7 +432,9 @@ fn a_cancelled_token_stops_the_anneal_before_a_sweep() {
         anneal(&graph, &schedule, 1, Some((&token, Some(3)))),
         Err(AnnealError::Cancelled)
     );
-    assert!(anneal(&graph, &schedule, 1, Some((&token, Some(4)))).is_ok());
+    let outcome = anneal(&graph, &schedule, 1, Some((&token, Some(4))))
+        .expect("watermark past cancel threshold runs");
+    assert_eq!(outcome.energy_milli, graph.energy(&outcome.spins));
 }
 
 #[test]

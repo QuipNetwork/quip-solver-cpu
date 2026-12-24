@@ -13,8 +13,9 @@ above panel A, clear of the data.
 import json
 import math
 import statistics as st
+from pathlib import Path
 
-rows = json.load(open("results.json"))["rows"]
+rows = json.loads(Path("results.json").read_text(encoding="utf-8"))["rows"]
 sizes = sorted({r["nodes"] for r in rows})
 by = {(r["kernel"], r["nodes"]): r for r in rows}
 
@@ -122,10 +123,10 @@ add(f'<text x="{ML - 8}" y="{say(6.0) + 8:.1f}" font-size="9" fill="#999" '
 
 labels_a = []
 for k in KERNELS:
-    pts = " ".join(f"{sx(n):.1f},{say(v):.1f}" for n, v in zip(sizes, time_ms[k]))
+    pts = " ".join(f"{sx(n):.1f},{say(v):.1f}" for n, v in zip(sizes, time_ms[k], strict=True))
     add(f'<polyline points="{pts}" fill="none" stroke="{COLOR[k]}" '
         f'stroke-width="{WIDTH[k]}"/>')
-    for n, v, hot in zip(sizes, time_ms[k], loaded[k]):
+    for n, v, hot in zip(sizes, time_ms[k], loaded[k], strict=True):
         if hot:
             add(f'<circle cx="{sx(n):.1f}" cy="{say(v):.1f}" r="3.2" fill="#fff" '
                 f'stroke="{COLOR[k]}" stroke-width="1.4"/>')
@@ -163,10 +164,10 @@ labels_b = [(sby(0), "cpu-sa", "baseline")]
 # every other series. Drawing them here would flatten the contest this panel
 # exists to show, so the strip above states their range instead.
 for k in ("cpu-gibbs", "cpu-sb", "cpu-bsb"):
-    pts = " ".join(f"{sx(n):.1f},{sby(v):.1f}" for n, v in zip(sizes, rel[k]))
+    pts = " ".join(f"{sx(n):.1f},{sby(v):.1f}" for n, v in zip(sizes, rel[k], strict=True))
     add(f'<polyline points="{pts}" fill="none" stroke="{COLOR[k]}" '
         f'stroke-width="{WIDTH[k]}"/>')
-    for n, v, e in zip(sizes, rel[k], err[k]):
+    for n, v, e in zip(sizes, rel[k], err[k], strict=True):
         add(f'<line x1="{sx(n):.1f}" y1="{sby(v - e):.1f}" x2="{sx(n):.1f}" '
             f'y2="{sby(v + e):.1f}" stroke="{COLOR[k]}" stroke-width="1"/>')
         add(f'<circle cx="{sx(n):.1f}" cy="{sby(v):.1f}" r="2.4" fill="{COLOR[k]}"/>')
@@ -189,5 +190,5 @@ add(f'<text x="{(ML + sx(x1)) / 2:.1f}" y="{B_BOT + 47}" font-size="11" fill="#3
     'text-anchor="middle">nodes (edges below)</text>')
 
 add("</svg>")
-open("kernel_comparison.svg", "w").write("\n".join(s))
+Path("kernel_comparison.svg").write_text("\n".join(s), encoding="utf-8")
 print("wrote kernel_comparison.svg")

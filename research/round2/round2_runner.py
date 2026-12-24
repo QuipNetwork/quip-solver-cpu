@@ -31,6 +31,7 @@ primitives ``scripts/round2_cpu.py`` orchestrates around it.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -40,12 +41,12 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, cast
+from typing import Any, cast
 
 import numpy as np
-
 from quip_solver_dwave import regimes, round2_io
 
 PathLike = os.PathLike
@@ -53,10 +54,10 @@ PathLike = os.PathLike
 # ---------------------------------------------------------------- constants
 
 #: The five sweep depths of the complete CPU comparison (controller ruling 1).
-SWEEP_DEPTHS: Tuple[int, ...] = (512, 2048, 8192, 32768, 131072)
+SWEEP_DEPTHS: tuple[int, ...] = (512, 2048, 8192, 32768, 131072)
 
 #: The pilot's sweep depths -- the first two rungs of the full ladder (controller ruling 1).
-PILOT_SWEEP_DEPTHS: Tuple[int, ...] = (512, 2048)
+PILOT_SWEEP_DEPTHS: tuple[int, ...] = (512, 2048)
 
 #: Kernels of the controlled comparison. ``cpu-msa`` (auto-select) never appears here.
 #: Final review ruling: ``cpu-msa`` auto-routes in Round 2 (unit-eligible -> the unit
@@ -64,11 +65,11 @@ PILOT_SWEEP_DEPTHS: Tuple[int, ...] = (512, 2048)
 #: to mean the unit kernel specifically. A consumer that filters `requested_kernel ==
 #: "cpu-msa"` across the two rounds will silently mix a Round-1 unit-only arm with a
 #: Round-2 auto-routed one -- never pool the two rounds by that bare kernel name.
-CONTROLLED_KERNELS: Tuple[str, ...] = ("cpu-sa", "cpu-msa-f64", "cpu-msa-unit")
+CONTROLLED_KERNELS: tuple[str, ...] = ("cpu-sa", "cpu-msa-f64", "cpu-msa-unit")
 
 #: The reference simulated annealing kernel used only by the captured-model set.
 NEAL_KERNEL = "dwave-neal"
-CAPTURED_KERNELS: Tuple[str, ...] = (*CONTROLLED_KERNELS, NEAL_KERNEL)
+CAPTURED_KERNELS: tuple[str, ...] = (*CONTROLLED_KERNELS, NEAL_KERNEL)
 
 #: The kernel whose eligibility is a per-model, empirically-checked outcome.
 UNIT_KERNEL = "cpu-msa-unit"
@@ -151,7 +152,7 @@ SIBLING_BUSY_CONTAMINATION_THRESHOLD = 0.20
 _PROC_STAT = Path("/proc/stat")
 
 
-def _parse_sibling_list(text: str, cpu: int) -> List[int]:
+def _parse_sibling_list(text: str, cpu: int) -> list[int]:
     """Every OTHER logical CPU named in one sysfs ``..._siblings_list`` value.
 
     Handles both the comma form (``"4,20"``, this host's shape) and the range
@@ -159,20 +160,20 @@ def _parse_sibling_list(text: str, cpu: int) -> List[int]:
     range notation whenever three or more consecutive IDs share a group, which
     a plain ``split(",")`` misparses as one huge integer (review, minor 4).
     """
-    ids: List[int] = []
+    ids: list[int] = []
     for part in text.split(","):
-        part = part.strip()
-        if not part:
+        cleaned = part.strip()
+        if not cleaned:
             continue
-        if "-" in part:
-            lo, hi = part.split("-", 1)
+        if "-" in cleaned:
+            lo, hi = cleaned.split("-", 1)
             ids.extend(range(int(lo), int(hi) + 1))
         else:
-            ids.append(int(part))
+            ids.append(int(cleaned))
     return [i for i in ids if i != cpu]
 
 
-def cpu_siblings(cpu: int) -> List[int]:
+def cpu_siblings(cpu: int) -> list[int]:
     """Every OTHER logical CPU on ``cpu``'s physical core (its full thread-sibling
     set, not just the first one -- review, minor 4: more than two threads per
     core needs the full set to group physical cores correctly). Empty with no
@@ -184,7 +185,7 @@ def cpu_siblings(cpu: int) -> List[int]:
     return _parse_sibling_list(path.read_text(encoding="utf-8").strip(), cpu)
 
 
-def cpu_sibling(cpu: int) -> Optional[int]:
+def cpu_sibling(cpu: int) -> int | None:
     """The other logical CPU on ``cpu``'s physical core (the first, if there is more
     than one), or None with no SMT sibling. See :func:`cpu_siblings` for the full
     set -- this single-value form stays the contamination sampler's own
@@ -195,9 +196,9 @@ def cpu_sibling(cpu: int) -> Optional[int]:
 
 
 def select_worker_cpus(
-    n: int, *, cpus: Optional[Sequence[int]] = None, allowed: Optional[Sequence[int]] = None,
+    n: int, *, cpus: Sequence[int] | None = None, allowed: Sequence[int] | None = None,
     siblings_of: Callable[[int], Sequence[int]] = cpu_siblings, avoid_cpu0: bool = True,
-) -> List[int]:
+) -> list[int]:
     """``n`` logical CPUs, one per physical core, with no SMT sibling among them.
 
     If ``cpus`` is given explicitly, validates every entry is in the allowed
@@ -224,7 +225,7 @@ def select_worker_cpus(
     if n < 1:
         raise ValueError(f"need at least 1 worker, got {n}")
 
-    def _physical(cpu: int) -> "frozenset[int]":
+    def _physical(cpu: int) -> frozenset[int]:
         return frozenset({cpu, *siblings_of(cpu)})
 
     if cpus is not None:
@@ -245,7 +246,7 @@ def select_worker_cpus(
 
     pool = sorted(allowed) if allowed is not None else sorted(os.sched_getaffinity(0))
     excluded = _physical(0) if avoid_cpu0 else frozenset()
-    chosen: List[int] = []
+    chosen: list[int] = []
     used: set = set()
     for cpu in pool:
         physical = _physical(cpu)
@@ -263,7 +264,7 @@ def select_worker_cpus(
     return chosen
 
 
-def cpufreq_governor(cpu: int) -> Optional[str]:
+def cpufreq_governor(cpu: int) -> str | None:
     """The cpufreq scaling governor of ``cpu``, or None where cpufreq is not exposed."""
     path = Path(f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_governor")
     if not path.exists():
@@ -271,7 +272,7 @@ def cpufreq_governor(cpu: int) -> Optional[str]:
     return path.read_text(encoding="utf-8").strip()
 
 
-def read_cpu_times(cpu: int) -> Tuple[float, float]:
+def read_cpu_times(cpu: int) -> tuple[float, float]:
     """``(busy, total)`` jiffies of one logical CPU from ``/proc/stat``.
 
     ``busy`` excludes idle and iowait, matching the usual definition of
@@ -287,7 +288,7 @@ def read_cpu_times(cpu: int) -> Tuple[float, float]:
     raise ValueError(f"{_PROC_STAT} has no line for cpu{cpu}")
 
 
-def busy_fraction(before: Tuple[float, float], after: Tuple[float, float]) -> Optional[float]:
+def busy_fraction(before: tuple[float, float], after: tuple[float, float]) -> float | None:
     """Share of elapsed jiffies spent busy between two :func:`read_cpu_times` samples.
 
     None when the two samples cover zero elapsed jiffies (a run too short for
@@ -309,10 +310,10 @@ class HostSample:
     loadavg_1m: float
     loadavg_5m: float
     loadavg_15m: float
-    governor: Optional[str]
-    sibling_cpu_times: Optional[Tuple[float, float]]
+    governor: str | None
+    sibling_cpu_times: tuple[float, float] | None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "loadavg_1m": self.loadavg_1m,
             "loadavg_5m": self.loadavg_5m,
@@ -321,7 +322,7 @@ class HostSample:
         }
 
 
-def sample_host(cpu: int, sibling: Optional[int]) -> HostSample:
+def sample_host(cpu: int, sibling: int | None) -> HostSample:
     load1, load5, load15 = os.getloadavg()
     sibling_times = read_cpu_times(sibling) if sibling is not None else None
     return HostSample(load1, load5, load15, cpufreq_governor(cpu), sibling_times)
@@ -330,16 +331,16 @@ def sample_host(cpu: int, sibling: Optional[int]) -> HostSample:
 @dataclass(frozen=True)
 class ContaminationVerdict:
     contaminated: bool
-    reasons: Tuple[str, ...]
-    sibling_busy_fraction: Optional[float]
-    thresholds: Dict[str, float]
+    reasons: tuple[str, ...]
+    sibling_busy_fraction: float | None
+    thresholds: dict[str, float]
     loadavg_1m_raw_before: float
     loadavg_1m_raw_after: float
     loadavg_1m_adjusted_before: float
     loadavg_1m_adjusted_after: float
     concurrent_workers: int
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "contaminated": self.contaminated,
             "reasons": list(self.reasons),
@@ -375,7 +376,7 @@ def check_contamination(before: HostSample, after: HostSample, *, concurrent_wor
     """
     adjusted_before = before.loadavg_1m - concurrent_workers
     adjusted_after = after.loadavg_1m - concurrent_workers
-    reasons: List[str] = []
+    reasons: list[str] = []
     if adjusted_before > LOADAVG_1M_CONTAMINATION_THRESHOLD:
         reasons.append(
             f"adjusted loadavg_1m before ({adjusted_before:.3f}, raw {before.loadavg_1m} minus "
@@ -386,7 +387,7 @@ def check_contamination(before: HostSample, after: HostSample, *, concurrent_wor
             f"adjusted loadavg_1m after ({adjusted_after:.3f}, raw {after.loadavg_1m} minus "
             f"{concurrent_workers} worker(s)) exceeds {LOADAVG_1M_CONTAMINATION_THRESHOLD}"
         )
-    sibling_busy: Optional[float] = None
+    sibling_busy: float | None = None
     if before.sibling_cpu_times is not None and after.sibling_cpu_times is not None:
         sibling_busy = busy_fraction(before.sibling_cpu_times, after.sibling_cpu_times)
         if sibling_busy is not None and sibling_busy > SIBLING_BUSY_CONTAMINATION_THRESHOLD:
@@ -413,7 +414,7 @@ def check_contamination(before: HostSample, after: HostSample, *, concurrent_wor
 # ------------------------------------------------------------------ identity
 
 
-def seed_for(model_hash: str, kernel: str, sweeps: int, reads: int, variant: str) -> Tuple[int, str]:
+def seed_for(model_hash: str, kernel: str, sweeps: int, reads: int, variant: str) -> tuple[int, str]:
     """``(seed, seed_input_hash)`` for one arm.
 
     Deterministic in ``(model_hash, kernel, sweeps, reads, variant)`` only --
@@ -467,15 +468,15 @@ class CpuJob:
             }
         )
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @staticmethod
-    def from_dict(payload: Dict[str, Any]) -> "CpuJob":
+    def from_dict(payload: dict[str, Any]) -> CpuJob:
         return CpuJob(**{field: payload[field] for field in CpuJob.__dataclass_fields__})
 
 
-def _seeded_shuffle(items: Sequence[Any], seed: int) -> List[Any]:
+def _seeded_shuffle(items: Sequence[Any], seed: int) -> list[Any]:
     order = list(items)
     import random
 
@@ -483,18 +484,18 @@ def _seeded_shuffle(items: Sequence[Any], seed: int) -> List[Any]:
     return order
 
 
-def _sorted_bundle_rows(index: Dict[str, Any], cell: str) -> List[Dict[str, Any]]:
+def _sorted_bundle_rows(index: dict[str, Any], cell: str) -> list[dict[str, Any]]:
     rows = [row for row in index["rows"] if row["cell"] == cell]
     rows.sort(key=lambda row: row["nonce"])
     return rows
 
 
-def build_pilot_jobs(index: Dict[str, Any], cells: Sequence[str]) -> List[CpuJob]:
+def build_pilot_jobs(index: dict[str, Any], cells: Sequence[str]) -> list[CpuJob]:
     """The five-model pilot: the first :data:`PILOT_MODELS_PER_CELL` sorted nonces per
     cell, :data:`PILOT_SWEEP_DEPTHS`, every controlled kernel, three timing
     repetitions with a reused seed, in a seeded ("randomized solver order") order.
     """
-    jobs: List[CpuJob] = []
+    jobs: list[CpuJob] = []
     for cell in cells:
         rows = _sorted_bundle_rows(index, cell)[:PILOT_MODELS_PER_CELL]
         for row in rows:
@@ -513,11 +514,11 @@ def build_pilot_jobs(index: Dict[str, Any], cells: Sequence[str]) -> List[CpuJob
     return _seeded_shuffle(jobs, PILOT_ORDER_SEED)
 
 
-def build_campaign_jobs(index: Dict[str, Any], cells: Sequence[str]) -> List[CpuJob]:
+def build_campaign_jobs(index: dict[str, Any], cells: Sequence[str]) -> list[CpuJob]:
     """The complete CPU comparison: :data:`CAMPAIGN_MODELS_PER_CELL` models per cell,
     :data:`SWEEP_DEPTHS`, every controlled kernel, one timing repetition each.
     """
-    jobs: List[CpuJob] = []
+    jobs: list[CpuJob] = []
     for cell in cells:
         rows = _sorted_bundle_rows(index, cell)[:CAMPAIGN_MODELS_PER_CELL]
         for row in rows:
@@ -535,7 +536,7 @@ def build_campaign_jobs(index: Dict[str, Any], cells: Sequence[str]) -> List[Cpu
     return _seeded_shuffle(jobs, CAMPAIGN_ORDER_SEED)
 
 
-def build_timing_subset_jobs(index: Dict[str, Any], cells: Sequence[str]) -> List[CpuJob]:
+def build_timing_subset_jobs(index: dict[str, Any], cells: Sequence[str]) -> list[CpuJob]:
     """A clean serial timing subset: one model per cell (the first by sorted nonce),
     every sweep depth, every controlled kernel (change: parallel workers,
     requirement 3).
@@ -549,7 +550,7 @@ def build_timing_subset_jobs(index: Dict[str, Any], cells: Sequence[str]) -> Lis
     considered. Not shuffled: the timing subset is small enough, and run serially
     enough, that job order carries no confound worth randomizing away.
     """
-    jobs: List[CpuJob] = []
+    jobs: list[CpuJob] = []
     for cell in cells:
         rows = _sorted_bundle_rows(index, cell)[:1]
         for row in rows:
@@ -567,10 +568,10 @@ def build_timing_subset_jobs(index: Dict[str, Any], cells: Sequence[str]) -> Lis
     return jobs
 
 
-def build_captured_jobs(index: Dict[str, Any], capture_manifest: Dict[str, Any]) -> List[CpuJob]:
+def build_captured_jobs(index: dict[str, Any], capture_manifest: dict[str, Any]) -> list[CpuJob]:
     """Build the four-arm comparison for each model with a physical-pilot capture."""
     indexed_rows = {(row["cell"], row["nonce"]): row for row in index["rows"]}
-    captured_models: Dict[Tuple[str, str], str] = {}
+    captured_models: dict[tuple[str, str], str] = {}
     for capture in capture_manifest["jobs"]:
         key = (capture["cell"], capture["nonce"])
         model_hash = capture["model_hash"]
@@ -578,7 +579,7 @@ def build_captured_jobs(index: Dict[str, Any], capture_manifest: Dict[str, Any])
         if prior_hash != model_hash:
             raise RunnerError(f"{key[0]}/{key[1]} has conflicting captured model hashes")
 
-    jobs: List[CpuJob] = []
+    jobs: list[CpuJob] = []
     for (cell, nonce), model_hash in captured_models.items():
         row = indexed_rows.get((cell, nonce))
         if row is None:
@@ -608,7 +609,7 @@ def _msa():
     return quip_msa
 
 
-def solver_identity() -> Dict[str, Any]:
+def solver_identity() -> dict[str, Any]:
     """``quip_msa``'s package version and a content hash of its loaded compiled extension.
 
     Recorded in every run record and folded into the run key (review finding 5), so a
@@ -625,8 +626,8 @@ def solver_identity() -> Dict[str, Any]:
         version = importlib.metadata.version("quip_msa")
         module_file = Path(quip_msa.__file__).resolve()
         binaries = sorted(module_file.parent.glob("*.so"))
-        binary_file: Optional[str] = None
-        binary_sha256: Optional[str] = None
+        binary_file: str | None = None
+        binary_sha256: str | None = None
         if len(binaries) == 1:
             binary_file = str(binaries[0])
             digest = hashlib.sha256()
@@ -645,7 +646,7 @@ def solver_identity() -> Dict[str, Any]:
         }
 
 
-def job_solver_identity(job: CpuJob, identity: Mapping[str, Any]) -> Dict[str, Any]:
+def job_solver_identity(job: CpuJob, identity: Mapping[str, Any]) -> dict[str, Any]:
     """Add the sampler package version only to ``dwave-neal`` job identities.
 
     The version is both recorded and hashed into that kernel's resume key. Other
@@ -681,8 +682,8 @@ def _array_input_hash(h: np.ndarray, edges: np.ndarray, j: np.ndarray) -> str:
 
 
 def kernel_input_for(
-    cell: str, kernel: str, h: np.ndarray, edges: np.ndarray, j: np.ndarray, beta_range: Tuple[float, float],
-) -> Dict[str, Any]:
+    cell: str, kernel: str, h: np.ndarray, edges: np.ndarray, j: np.ndarray, beta_range: tuple[float, float],
+) -> dict[str, Any]:
     """The exact ``(h, edges, j, beta_range)`` ``kernel`` takes for ``cell``, plus the
     energy scale needed to convert its reported energies back to the canonical model.
 
@@ -728,7 +729,7 @@ def kernel_input_for(
     }
 
 
-def unit_kernel_ineligibility_reason(h: np.ndarray, j: np.ndarray) -> Optional[str]:
+def unit_kernel_ineligibility_reason(h: np.ndarray, j: np.ndarray) -> str | None:
     """Why ``cpu-msa-unit`` cannot take this canonical model, checked BEFORE the kernel
     is ever called -- so an eligibility gap is recorded as "unsupported", and any OTHER
     ``ValueError`` the kernel itself raises is a real "failed" record, never mistaken
@@ -752,7 +753,7 @@ def unit_kernel_ineligibility_reason(h: np.ndarray, j: np.ndarray) -> Optional[s
 
 def execute_cpu_job(
     job: CpuJob, bundles_root: PathLike
-) -> Tuple[Dict[str, Any], Optional[Dict[str, np.ndarray]]]:
+) -> tuple[dict[str, Any], dict[str, np.ndarray] | None]:
     """Run one :class:`CpuJob` in the current process; return ``(record, samples)``.
 
     ``record`` is JSON-safe. ``samples`` is ``{"spins": ..., "energies": ...}``
@@ -787,7 +788,7 @@ def execute_cpu_job(
     effective_seed = job.seed % (1 << 31) if job.kernel == NEAL_KERNEL else None
     t_setup_end = time.perf_counter()
 
-    record: Dict[str, Any] = {
+    record: dict[str, Any] = {
         "schema": "round2-cpu-run-v1",
         "run_key": job.run_key(bundles_root, identity),
         "cell": job.cell,
@@ -808,7 +809,7 @@ def execute_cpu_job(
         "solver_identity": identity,
     }
 
-    def _unsupported(reason: str) -> Tuple[Dict[str, Any], None]:
+    def _unsupported(reason: str) -> tuple[dict[str, Any], None]:
         record.update(
             unsupported=True, unsupported_reason=reason, exit_ok=True, error=None,
             observed_kernel=None, representation=None, workspace_bytes=None, rng_scheme=None,
@@ -819,7 +820,7 @@ def execute_cpu_job(
         record["peak_rss_kb"] = _peak_rss_kb()
         return record, None
 
-    def _failed(reason: str) -> Tuple[Dict[str, Any], None]:
+    def _failed(reason: str) -> tuple[dict[str, Any], None]:
         record.update(
             unsupported=False, unsupported_reason=None, exit_ok=False, error=reason,
             observed_kernel=None, representation=None, workspace_bytes=None, rng_scheme=None,
@@ -869,7 +870,7 @@ def execute_cpu_job(
     try:
         if job.kernel == NEAL_KERNEL:
             assert effective_seed is not None
-            quadratic: Dict[Tuple[Any, Any], float] = {}
+            quadratic: dict[tuple[Any, Any], float] = {}
             for edge, coupling in zip(edges, j):
                 pair = (int(edge[0]), int(edge[1]))
                 quadratic[pair] = quadratic.get(pair, 0.0) + float(coupling)
@@ -932,7 +933,7 @@ def execute_cpu_job(
         workspace_bytes=meta["workspace_bytes"], rng_scheme=meta.get("rng_scheme"),
         elapsed_sampling_s=t_sample_end - t_sample_start,
         best_energy=float(rescored.min()), mean_energy=float(rescored.mean()),
-        unique_reads=int(len(np.unique(spins, axis=0))),
+        unique_reads=len(np.unique(spins, axis=0)),
     )
     record["wall_s"] = time.perf_counter() - t_start
     record["peak_rss_kb"] = _peak_rss_kb()
@@ -959,8 +960,8 @@ _RECORD_FIELDS = (
 
 def failure_record(
     job: CpuJob, bundles_root: PathLike, exc: BaseException,
-    *, identity: Optional[Mapping[str, Any]] = None, model_hash: Optional[str] = None,
-) -> Dict[str, Any]:
+    *, identity: Mapping[str, Any] | None = None, model_hash: str | None = None,
+) -> dict[str, Any]:
     """A well-formed, fully-shaped run record for a job that raised before it could produce one.
 
     Used for anything :func:`execute_cpu_job` did not itself catch: a
@@ -976,7 +977,7 @@ def failure_record(
     afterward); otherwise it stays None.
     """
     identity = job_solver_identity(job, identity if identity is not None else solver_identity())
-    record: Dict[str, Any] = {
+    record: dict[str, Any] = {
         "schema": "round2-cpu-run-v1",
         "run_key": job.run_key(bundles_root, identity),
         "cell": job.cell,
@@ -1043,14 +1044,12 @@ class Cancelled(RuntimeError):
     """
 
 
-def _kill_process_group(proc: "subprocess.Popen[bytes]") -> None:
-    try:
+def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
+    with contextlib.suppress(ProcessLookupError):
         os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-    except ProcessLookupError:
-        pass
 
 
-def _spawn(cmd: Sequence[str], env: Optional[Mapping[str, str]]) -> "subprocess.Popen[bytes]":
+def _spawn(cmd: Sequence[str], env: Mapping[str, str] | None) -> subprocess.Popen[bytes]:
     child_env = dict(os.environ)
     if env is not None:
         child_env.update(env)
@@ -1063,7 +1062,7 @@ def _spawn(cmd: Sequence[str], env: Optional[Mapping[str, str]]) -> "subprocess.
     return subprocess.Popen(cmd, start_new_session=True, env=child_env)
 
 
-def _wait_with_timeout(proc: "subprocess.Popen[bytes]", hard_deadline_s: float) -> Tuple[bool, float]:
+def _wait_with_timeout(proc: subprocess.Popen[bytes], hard_deadline_s: float) -> tuple[bool, float]:
     """Wait for ``proc``, killing its whole process group if ``hard_deadline_s`` elapses first."""
     start = time.perf_counter()
     try:
@@ -1077,8 +1076,8 @@ def _wait_with_timeout(proc: "subprocess.Popen[bytes]", hard_deadline_s: float) 
 
 def run_subprocess_with_hard_deadline(
     cmd: Sequence[str], hard_deadline_s: float,
-    *, env: Optional[Mapping[str, str]] = None, on_spawn: Optional[Any] = None,
-) -> Tuple[bool, float]:
+    *, env: Mapping[str, str] | None = None, on_spawn: Any | None = None,
+) -> tuple[bool, float]:
     """Run ``cmd`` to completion, or kill its whole process group after ``hard_deadline_s``.
 
     Crash protection only for CPU-job subprocesses. Returns
@@ -1134,13 +1133,13 @@ class ActiveProcesses:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._procs: "set[subprocess.Popen[bytes]]" = set()
+        self._procs: set[subprocess.Popen[bytes]] = set()
 
-    def add(self, proc: "subprocess.Popen[bytes]") -> None:
+    def add(self, proc: subprocess.Popen[bytes]) -> None:
         with self._lock:
             self._procs.add(proc)
 
-    def discard(self, proc: "subprocess.Popen[bytes]") -> None:
+    def discard(self, proc: subprocess.Popen[bytes]) -> None:
         with self._lock:
             self._procs.discard(proc)
 
@@ -1162,8 +1161,8 @@ class ActiveProcesses:
 
 def run_subprocess_tracked(
     cmd: Sequence[str], hard_deadline_s: float, *, registry: ActiveProcesses, cancelled_event: threading.Event,
-    env: Optional[Mapping[str, str]] = None, on_spawn: Optional[Any] = None,
-) -> Tuple[bool, float]:
+    env: Mapping[str, str] | None = None, on_spawn: Any | None = None,
+) -> tuple[bool, float]:
     """Like :func:`run_subprocess_with_hard_deadline`, but safe to call from a
     worker thread of a parallel run.
 
@@ -1195,10 +1194,10 @@ def run_subprocess_tracked(
 
 
 def _run_one_cmd(
-    job: CpuJob, *, bundles_root: PathLike, out_dir: PathLike, cpu: Optional[int], script_path: PathLike,
-    attempt: int, python_exe: Optional[str], hard_deadline_s_override: Optional[float],
+    job: CpuJob, *, bundles_root: PathLike, out_dir: PathLike, cpu: int | None, script_path: PathLike,
+    attempt: int, python_exe: str | None, hard_deadline_s_override: float | None,
     timing_mode: str, concurrent_workers: int,
-) -> List[str]:
+) -> list[str]:
     python_exe = python_exe or sys.executable
     cmd = [
         python_exe, str(script_path), "run-one",
@@ -1221,15 +1220,15 @@ def run_one_subprocess(
     *,
     bundles_root: PathLike,
     out_dir: PathLike,
-    cpu: Optional[int],
+    cpu: int | None,
     script_path: PathLike,
     attempt: int,
-    python_exe: Optional[str] = None,
+    python_exe: str | None = None,
     hard_deadline_s: float = DEFAULT_HARD_DEADLINE_S,
-    hard_deadline_s_override: Optional[float] = None,
+    hard_deadline_s_override: float | None = None,
     timing_mode: str = "serial",
     concurrent_workers: int = 1,
-) -> Tuple[bool, float]:
+) -> tuple[bool, float]:
     """Run one job in a fresh ``run-one`` subprocess, pinned to ``cpu``. Returns ``(exit_ok, wall_s)``.
 
     Serial use only (a single worker) -- see :func:`run_one_subprocess_tracked` for
@@ -1264,16 +1263,16 @@ def run_one_subprocess_tracked(
     *,
     bundles_root: PathLike,
     out_dir: PathLike,
-    cpu: Optional[int],
+    cpu: int | None,
     script_path: PathLike,
     attempt: int,
     registry: ActiveProcesses,
     cancelled_event: threading.Event,
     concurrent_workers: int,
-    python_exe: Optional[str] = None,
+    python_exe: str | None = None,
     hard_deadline_s: float = DEFAULT_HARD_DEADLINE_S,
-    hard_deadline_s_override: Optional[float] = None,
-) -> Tuple[bool, float]:
+    hard_deadline_s_override: float | None = None,
+) -> tuple[bool, float]:
     """Like :func:`run_one_subprocess`, but for one worker thread of a parallel run
     (``timing_mode`` is always ``"parallel"`` here -- a single-worker run uses
     :func:`run_one_subprocess` instead). See :func:`run_subprocess_tracked` for the
@@ -1300,13 +1299,13 @@ def run_one_subprocess_tracked(
 
 def build_qpu_deadline_record(
     *,
-    elapsed_s: Optional[float],
+    elapsed_s: float | None,
     deadline_s: float,
     exit_ok: bool,
     charge_known: bool,
-    access_us: Optional[int] = None,
-    reconciled_at: Optional[str] = None,
-) -> Dict[str, Any]:
+    access_us: int | None = None,
+    reconciled_at: str | None = None,
+) -> dict[str, Any]:
     """The record shape of a QPU application-deadline comparison (task brief, step 6).
 
     Task 9 fills in the real numbers; this only defines and validates the
@@ -1350,7 +1349,7 @@ def build_qpu_deadline_record(
 
 
 def estimate_campaign(
-    pilot_wall_s: Dict[Tuple[str, int], float],
+    pilot_wall_s: dict[tuple[str, int], float],
     *,
     cells: int = 5,
     models_per_cell: int = CAMPAIGN_MODELS_PER_CELL,
@@ -1358,7 +1357,7 @@ def estimate_campaign(
     kernels: Sequence[str] = CONTROLLED_KERNELS,
     unsupported_kernel_cells: int = 0,
     workers: int = 12,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Linear-in-sweeps extrapolation of the pilot's median wall time to the full campaign.
 
     ``pilot_wall_s`` maps ``(kernel, sweeps)`` to a representative (median)
@@ -1375,7 +1374,7 @@ def estimate_campaign(
     is dropped from the core-second total, not double-counted as an SA run.
     """
     total_core_s = 0.0
-    per_kernel: Dict[str, float] = {}
+    per_kernel: dict[str, float] = {}
     for kernel in kernels:
         kernel_cells = cells - unsupported_kernel_cells if kernel == UNIT_KERNEL else cells
         kernel_core_s = 0.0
@@ -1412,7 +1411,7 @@ MILLI_CELLS = frozenset({"native-pm1", "native-125", "diamond-pm1", "cubic-dimer
 def qpu_seed_lanes(
     cell: str, nonce: str, h: np.ndarray, edges: np.ndarray, j: np.ndarray,
     round1_root: PathLike, anneal_dir: str = "qpu-80", lanes: int = SEED_LANES,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """The ``lanes`` lowest-energy Round 1 QPU reads for this model, validated against the bundle.
 
     Raises :class:`RunnerError` if the saved reads do not rescore against the
@@ -1449,7 +1448,7 @@ def qpu_seed_lanes(
 def cpu_lite_seed_lanes(
     h: np.ndarray, edges: np.ndarray, j: np.ndarray, seed: int,
     lite_sweeps: int = CPU_LITE_SWEEPS, lanes: int = SEED_LANES,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """The ``lanes`` lowest-energy reads of a shallow (``lite_sweeps``), cold ``cpu-msa-f64`` run.
 
     The CPU-native "second, separate control" for the seeded/cold comparison
@@ -1496,7 +1495,7 @@ def seeded_sweep_run_key(
 def execute_seeded_sweep_job(
     cell: str, nonce: str, bundles_root: PathLike, round1_root: PathLike, seed_source: str,
     sweeps: int = SEEDED_SWEEPS,
-) -> Tuple[Dict[str, Any], Optional[Dict[str, np.ndarray]]]:
+) -> tuple[dict[str, Any], dict[str, np.ndarray] | None]:
     """One seeded/cold comparison at ``sweeps``: :data:`SEED_LANES` lanes from ``seed_source``
     ("qpu" or "cpu-lite"), plus :data:`COLD_LANES` lanes on a genuinely separate cold
     anneal, both on ``cpu-msa-f64``.
@@ -1538,7 +1537,7 @@ def execute_seeded_sweep_job(
     hot, cold = beta_range
     seeded_start_beta = math.sqrt(hot * cold)
     cold_start_beta = hot  # the unseeded call's own default: the full ladder starts hot.
-    record: Dict[str, Any] = {
+    record: dict[str, Any] = {
         "schema": "round2-seeded-sweep-v2",
         "cell": cell, "nonce": nonce, "model_hash": manifest["hash"], "seed_source": seed_source,
         "sweeps": sweeps, "reads": reads, "seed_lanes": SEED_LANES, "cold_lanes": COLD_LANES,
@@ -1581,10 +1580,10 @@ def execute_seeded_sweep_job(
     record.update(
         unsupported=False, unsupported_reason=None, exit_ok=True, error=None,
         # The read-only companion stub predates the new binding metadata key.
-        seeded_beta_ladder=cast(Dict[str, Any], seeded_meta)["beta_ladder"],
-        cold_beta_ladder=cast(Dict[str, Any], cold_meta)["beta_ladder"],
+        seeded_beta_ladder=cast(dict[str, Any], seeded_meta)["beta_ladder"],
+        cold_beta_ladder=cast(dict[str, Any], cold_meta)["beta_ladder"],
         observed_kernel="cpu-msa-f64", representation=seeded_meta["representation"],
         best_seeded_energy=float(seeded_energies.min()), best_cold_energy=float(cold_energies.min()),
-        unique_reads=int(len(np.unique(spins, axis=0))),
+        unique_reads=len(np.unique(spins, axis=0)),
     )
     return record, {"spins": spins, "energies": rescored}

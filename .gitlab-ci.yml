@@ -19,6 +19,7 @@ variables:
 
 default:
   tags: [linux, amd64]
+  timeout: 25m
   # A push to a branch cancels the running jobs of the pipeline it supersedes,
   # so a stack of rebased branches does not queue behind stale work.
   interruptible: true
@@ -186,10 +187,12 @@ test:
     # depends on a build. Without it the tree drifts silently, because no other
     # job reads formatting.
     - cargo fmt --all -- --check
-    # --all-features puts the experimental backends inside the same
-    # zero-warnings gate and the same test command as the production ones.
+    # `--features experimental` tests the experimental backends alongside the
+    # production ones without enabling `fine-spans` (which injects per-spin
+    # spans into hot loops and distorts timing assertions). Clippy still runs
+    # with `--all-features` so `fine-spans` stays compile- and lint-checked.
     # Per-binary conformance coverage still differs; see tests/conformance.rs.
-    - cargo test --release --all-features
+    - cargo test --release --features experimental
     - cargo clippy --release --all-targets --all-features -- -D warnings
 
 # The Python binding is its own cargo workspace, so the job above never builds
@@ -200,6 +203,8 @@ test-py:
   extends: .toolchain
   stage: test
   needs: []
+  variables:
+    PYO3_PYTHON: /opt/venv/bin/python
   # py/ is its own workspace, so its build tree is py/target, not target/.
   cache:
     key:
@@ -215,9 +220,9 @@ test-py:
   script:
     - cd py
     - cargo fmt -- --check
-    - cargo clippy --release -- -D warnings
     - maturin develop --release
-    - pytest tests -q
+    - cargo clippy --release -- -D warnings
+    - pytest tests -q --durations=10
 
 .build:
   stage: build
@@ -263,6 +268,7 @@ build-linux-arm64:
 # `test` job already proves the crate compiles on every pipeline.
 build-darwin-arm64:
   extends: [.build, .macos]
+  timeout: 30m
   variables:
     BIN_DIR: target/release
     ASSET_SUFFIX: darwin-arm64

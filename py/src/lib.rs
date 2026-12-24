@@ -247,9 +247,15 @@ impl Msa {
             num_reads,
             kernel,
         )
-        .map_err(|error| match error {
-            ResearchError::MemoryLimit { .. } => MemoryLimitError::new_err(error.to_string()),
-            _ => PyValueError::new_err(error.to_string()),
+        .map_err(|error| {
+            let message = error.to_string();
+            match error {
+                ResearchError::MemoryLimit { .. } => MemoryLimitError::new_err(message),
+                ResearchError::InvalidInput(_)
+                | ResearchError::UnsupportedUnitModel(_)
+                | ResearchError::SeededScalarUnsupported
+                | ResearchError::Cancelled => PyValueError::new_err(message),
+            }
         })?;
         let graph = build_graph(&h, &edges, &j)?;
         let nodes = graph.h.len();

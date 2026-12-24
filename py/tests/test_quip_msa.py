@@ -9,18 +9,7 @@ import numpy as np
 import pytest
 
 import quip_msa
-
-
-def ring(n: int):
-    """The conformance driver's proof ring: ``planted`` satisfies every bond."""
-
-    def spin(i: int) -> int:
-        return 1 if ((i * 2_654_435_761) >> 7) & 1 else -1
-
-    planted = np.array([spin(i) for i in range(n)], dtype=np.int8)
-    edges = np.array([(i, (i + 1) % n) for i in range(n)], dtype=np.int64)
-    j = np.array([-float(planted[u]) * float(planted[v]) for u, v in edges])
-    return np.zeros(n), edges, j, planted
+from helpers import ring
 
 
 def test_a_cold_run_returns_one_row_per_read_and_consensus_energies():
@@ -81,7 +70,7 @@ def test_an_edge_outside_the_problem_is_a_value_error_not_a_crash():
     h, edges, j, _ = ring(8)
     edges = edges.copy()
     edges[0, 1] = 99
-    with pytest.raises(ValueError, match="outside 0..8"):
+    with pytest.raises(ValueError, match=r"outside 0\.\.8"):
         quip_msa.Msa().sample(h, edges, j, num_sweeps=8, num_reads=1)
 
 

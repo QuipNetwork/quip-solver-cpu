@@ -89,49 +89,6 @@ fn the_command_line_declares_the_twisted_dimer_family() {
 }
 
 #[tokio::test]
-async fn the_session_advertises_what_the_command_line_prints() {
-    let _guard = GATE.lock().await;
-    let caps = command_line_capabilities();
-    let report = drive_miner(BIN, &socket("caps")).await;
-    assert!(report.handshake_ok, "handshake failed");
-    let hello = report
-        .hello
-        .as_ref()
-        .and_then(|hello| hello.capabilities.as_ref())
-        .expect("Hello carries capabilities");
-    let answered = report
-        .capabilities_received
-        .as_ref()
-        .expect("a GetCapabilities answer");
-    for (source, session) in [("Hello", hello), ("GetCapabilities", answered)] {
-        assert_eq!(session.backend(), Backend::Cpu, "{source}");
-        assert_eq!(session.algorithm(), Algorithm::Otsuka, "{source}");
-        assert_eq!(session.solver_id, SOLVER_ID, "{source}");
-        for (list, families) in [
-            ("generatedFamilies", &session.generated_families),
-            ("acceptedFamilies", &session.accepted_families),
-        ] {
-            let ids: Vec<&str> = families.iter().map(|f| f.family_id.as_str()).collect();
-            assert_eq!(ids, expected_family_ids(list), "{source} {list}");
-            assert!(
-                families.iter().all(|f| f.revisions == vec![1]),
-                "{source} {list}"
-            );
-        }
-        assert_eq!(
-            u64::from(session.max_nodes),
-            caps["maxNodes"].as_u64().unwrap(),
-            "{source}"
-        );
-        assert_eq!(
-            u64::from(session.max_edges),
-            caps["maxEdges"].as_u64().unwrap(),
-            "{source}"
-        );
-    }
-}
-
-#[tokio::test]
 async fn the_family_gate_grades_the_binary_conformant() {
     let _guard = GATE.lock().await;
     let report = drive_miner_family(BIN, &[], &socket("family")).await;
@@ -170,8 +127,44 @@ async fn the_family_gate_grades_the_binary_conformant() {
 #[tokio::test]
 async fn plain_jobs_pass_the_session_conformance() {
     let _guard = GATE.lock().await;
+    let caps = command_line_capabilities();
     let report = drive_miner(BIN, &socket("plain")).await;
     assert!(report.handshake_ok, "handshake failed");
+    let hello = report
+        .hello
+        .as_ref()
+        .and_then(|hello| hello.capabilities.as_ref())
+        .expect("Hello carries capabilities");
+    let answered = report
+        .capabilities_received
+        .as_ref()
+        .expect("a GetCapabilities answer");
+    for (source, session) in [("Hello", hello), ("GetCapabilities", answered)] {
+        assert_eq!(session.backend(), Backend::Cpu, "{source}");
+        assert_eq!(session.algorithm(), Algorithm::Otsuka, "{source}");
+        assert_eq!(session.solver_id, SOLVER_ID, "{source}");
+        for (list, families) in [
+            ("generatedFamilies", &session.generated_families),
+            ("acceptedFamilies", &session.accepted_families),
+        ] {
+            let ids: Vec<&str> = families.iter().map(|f| f.family_id.as_str()).collect();
+            assert_eq!(ids, expected_family_ids(list), "{source} {list}");
+            assert!(
+                families.iter().all(|f| f.revisions == vec![1]),
+                "{source} {list}"
+            );
+        }
+        assert_eq!(
+            u64::from(session.max_nodes),
+            caps["maxNodes"].as_u64().unwrap(),
+            "{source}"
+        );
+        assert_eq!(
+            u64::from(session.max_edges),
+            caps["maxEdges"].as_u64().unwrap(),
+            "{source}"
+        );
+    }
     for id in [
         &b"job-1"[..],
         b"job-2",

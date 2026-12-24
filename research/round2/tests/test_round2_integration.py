@@ -34,16 +34,14 @@ import json
 import math
 import sys
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any
 
 import numpy as np
-
-from quip_solver_dwave import regime_io, round2_io
-from quip_solver_dwave.ocean import SampleResult
-
 import round2_metrics as metrics
 import round2_report as report
 import round2_runner as runner
+from quip_solver_dwave import regime_io, round2_io
+from quip_solver_dwave.ocean import SampleResult
 
 D_ROOT = Path("/home/carback1/quip-solver-dwave")
 CAPTURE_SCRIPT = D_ROOT / "scripts" / "round2_capture.py"
@@ -104,7 +102,7 @@ class _FakeSampler:
         self._live_nodes = list(live_nodes)
         self._live_edges = list(live_edges)
         self.access_us = access_us
-        self.calls: List[Dict[str, Any]] = []
+        self.calls: list[dict[str, Any]] = []
         self.closed = False
 
     @property
@@ -168,7 +166,7 @@ def _write_range_audit(range_audit_dir: Path) -> None:
     regime_io.atomic_savez(model_dir / "arrays.npz", h_100=BUNDLE_H, j_100=BUNDLE_J)
 
 
-def _job_spec(tmp_path: Path) -> Dict[str, Any]:
+def _job_spec(tmp_path: Path) -> dict[str, Any]:
     return {
         "cells": [CELL], "nonces": {CELL: [NONCE]}, "requested_scales": [1.0],
         "anneal_us": [80], "reads": 8, "order_seed": 1,
@@ -178,11 +176,11 @@ def _job_spec(tmp_path: Path) -> Dict[str, Any]:
     }
 
 
-def _run_cpu_arms(bundles_root: Path) -> Dict[str, Dict[str, Any]]:
+def _run_cpu_arms(bundles_root: Path) -> dict[str, dict[str, Any]]:
     """Every controlled kernel, run for real (the actual ``quip_msa`` kernel, never
     a double) through ``round2_runner.execute_cpu_job``.
     """
-    records: Dict[str, Dict[str, Any]] = {}
+    records: dict[str, dict[str, Any]] = {}
     for kernel in runner.CONTROLLED_KERNELS:
         seed, seed_input_hash = runner.seed_for("integration-fixture", kernel, 8, 4, "timing")
         job = runner.CpuJob(
@@ -229,7 +227,7 @@ def test_offline_pipeline_end_to_end(tmp_path, monkeypatch):
 
     # ---- 2. Fake QPU capture: D's audited runner, --mock only, never a live sampler.
     round2_capture = _load_round2_capture()
-    connect_calls: List[bool] = []
+    connect_calls: list[bool] = []
 
     def guarded_connect(mock):
         connect_calls.append(mock)

@@ -100,7 +100,7 @@ impl std::fmt::Display for BenchError {
 
 impl std::error::Error for BenchError {}
 
-fn load_topology(topology: Option<&PathBuf>) -> Result<Option<Topology>, BenchError> {
+fn load_topology(topology: Option<&Path>) -> Result<Option<Topology>, BenchError> {
     let Some(path) = topology else {
         return Ok(None);
     };
@@ -116,7 +116,7 @@ fn models(args: &BenchArgs) -> Result<Vec<ModelSpec>, BenchError> {
             Ok(vec![synthetic(*n_nodes, *n_edges, args.seed)])
         }
         SourceKind::Corpus { path, topology } => {
-            let topo = load_topology(topology.as_ref())?;
+            let topo = load_topology(topology.as_deref())?;
             let mut specs =
                 from_jsonl(path, topo.as_ref()).map_err(|e| BenchError::Source(e.to_string()))?;
             if let Some(limit) = args.limit {
@@ -182,6 +182,13 @@ fn bench_one(args: &BenchArgs, spec: &ModelSpec) -> Result<(), BenchError> {
 
 /// Run the bench over every model in the source, writing one report + folded
 /// file per model into `out_dir`.
+///
+/// # Errors
+///
+/// Returns [`BenchError::Io`] if `out_dir`, a folded stack file, or a report
+/// file cannot be created or written, [`BenchError::Source`] if loading the
+/// corpus or topology fails, or [`BenchError::Serialize`] if JSON
+/// serialization fails.
 pub fn run_bench(args: &BenchArgs) -> Result<(), BenchError> {
     std::fs::create_dir_all(&args.out_dir)
         .map_err(|e| BenchError::Io(format!("create out dir: {e}")))?;
@@ -245,6 +252,11 @@ pub(crate) fn ensure_always_interested_global_default() {
 /// `tracing-flame` folded stacks to `folded_path`. The subscriber is installed
 /// only for the duration of `f` (`with_default`), so it never leaks into other
 /// tests or a session process.
+///
+/// # Errors
+///
+/// Returns [`BenchError::Io`] if `folded_path` cannot be opened for writing or
+/// flushing the folded stacks fails.
 pub fn run_instrumented<R>(
     agg: &Arc<TimingAggregator>,
     folded_path: &Path,

@@ -13,15 +13,13 @@ import os
 import signal
 import threading
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any
 
 import numpy as np
 import pytest
-
-from quip_solver_dwave import round2_io
-
 import round2_cpu as cpu
 import round2_runner as runner
+from quip_solver_dwave import round2_io
 
 BUNDLE_EDGES = np.array([[0, 1], [1, 2]], dtype=np.int64)
 IDENTITY = {"package": "quip_msa", "version": "0.1.0", "binary_sha256": "abc123", "error": None}
@@ -44,10 +42,18 @@ def _write_bundle(bundles_root: Path, cell: str, nonce: str) -> str:
 def _job(cell: str = "native-pm1", nonce: str | None = None, **overrides: Any) -> runner.CpuJob:
     nonce = nonce or _nonce(0)
     seed, seed_hash = runner.seed_for("m", "cpu-sa", 512, 64, "timing")
-    fields: Dict[str, Any] = dict(
-        cell=cell, nonce=nonce, kernel="cpu-sa", sweeps=512, reads=64,
-        repetition_id=0, repetition_kind="timing", variant="timing", seed=seed, seed_input_hash=seed_hash,
-    )
+    fields: dict[str, Any] = {
+        "cell": cell,
+        "nonce": nonce,
+        "kernel": "cpu-sa",
+        "sweeps": 512,
+        "reads": 64,
+        "repetition_id": 0,
+        "repetition_kind": "timing",
+        "variant": "timing",
+        "seed": seed,
+        "seed_input_hash": seed_hash,
+    }
     fields.update(overrides)
     return runner.CpuJob(**fields)
 
@@ -455,7 +461,7 @@ def test_parallel_run_is_resumable_like_the_serial_path(tmp_path):
         assert not cpu._attempt_paths(out_dir, job, 1)[0].exists()
 
 
-def test_parallel_run_killed_by_sigterm_leaves_no_false_completed_record(tmp_path):
+def test_parallel_run_killed_by_sigterm_leaves_no_false_completed_record(tmp_path, monkeypatch):
     bundles_root = tmp_path / "bundles"
     jobs = []
     for i in range(16):
@@ -464,13 +470,29 @@ def test_parallel_run_killed_by_sigterm_leaves_no_false_completed_record(tmp_pat
         jobs.append(_job(nonce=nonce, kernel="cpu-msa-unit", sweeps=512))
     out_dir = tmp_path / "out"
 
-    timer = threading.Timer(0.05, lambda: os.kill(os.getpid(), signal.SIGTERM))
-    timer.start()
-    try:
-        with pytest.raises(runner.Cancelled):
-            cpu._run_jobs(jobs, bundles_root, out_dir, cpus=[10, 11])
-    finally:
-        timer.cancel()
+    real_run = runner.run_subprocess_tracked
+    signalled = False
+    signal_lock = threading.Lock()
+
+    def run_and_signal(*args, **kwargs):
+        nonlocal signalled
+        original_on_spawn = kwargs.get("on_spawn")
+
+        def on_spawn(pid: int) -> None:
+            nonlocal signalled
+            if original_on_spawn is not None:
+                original_on_spawn(pid)
+            with signal_lock:
+                if not signalled:
+                    signalled = True
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+        kwargs["on_spawn"] = on_spawn
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "run_subprocess_tracked", run_and_signal)
+    with pytest.raises(runner.Cancelled):
+        cpu._run_jobs(jobs, bundles_root, out_dir, cpus=[10, 11])
 
     completed = []
     for job in jobs:
@@ -525,10 +547,13 @@ def _seeded_sweep_index(bundles_root: Path, cell: str = "native-pm1") -> str:
 def _seeded_sweep_args(tmp_path: Path, **overrides: Any):
     import argparse
 
-    fields: Dict[str, Any] = dict(
-        bundles_root=str(tmp_path / "bundles"), round1_root=str(tmp_path / "round1"),
-        out_root=str(tmp_path / "cpu"), cells=["native-pm1"], models=1,
-    )
+    fields: dict[str, Any] = {
+        "bundles_root": str(tmp_path / "bundles"),
+        "round1_root": str(tmp_path / "round1"),
+        "out_root": str(tmp_path / "cpu"),
+        "cells": ["native-pm1"],
+        "models": 1,
+    }
     fields.update(overrides)
     return argparse.Namespace(**fields)
 
@@ -608,7 +633,7 @@ def test_seeded_sweep_resume_refuses_a_run_key_mismatch(tmp_path, monkeypatch):
 def test_timing_subset_runs_on_every_named_cpu(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     # The timing subset runs on a loaded host (maintainer, 2026-09-24): it
     # takes the fastest run as the run speed, so it uses every named core.
-    seen: Dict[str, Any] = {}
+    seen: dict[str, Any] = {}
     monkeypatch.setattr(cpu, "_load_index", lambda root: {})
     monkeypatch.setattr(runner, "build_timing_subset_jobs", lambda index, cells: [])
     monkeypatch.setattr(runner, "select_worker_cpus", lambda n, cpus=None: list(cpus or []))
@@ -632,10 +657,10 @@ def test_captured_command_loads_manifest_and_uses_captured_output_directory(
     capture_manifest = tmp_path / "physical-capture-manifest.json"
     capture_payload = {"jobs": [{"cell": "native-pm1", "nonce": _nonce(0), "model_hash": "captured-hash"}]}
     capture_manifest.write_text(json.dumps(capture_payload), encoding="utf-8")
-    seen: Dict[str, Any] = {}
+    seen: dict[str, Any] = {}
     monkeypatch.setattr(cpu, "_load_index", lambda root: {"rows": []})
 
-    def build_jobs(index: Dict[str, Any], manifest: Dict[str, Any]) -> list:
+    def build_jobs(index: dict[str, Any], manifest: dict[str, Any]) -> list:
         seen["manifest"] = manifest
         return []
 
@@ -661,5 +686,5 @@ def test_captured_command_loads_manifest_and_uses_captured_output_directory(
 def test_captured_command_defaults_to_the_round3_cpu_root():
     args = cpu.build_parser().parse_args(["captured"])
 
-    assert cpu.DEFAULT_CAPTURED_CPU_ROOT == Path("/home/carback1/quip-data/regimes/round3/cpu")
+    assert Path("/home/carback1/quip-data/regimes/round3/cpu") == cpu.DEFAULT_CAPTURED_CPU_ROOT
     assert args.out_root == str(cpu.DEFAULT_CAPTURED_CPU_ROOT)

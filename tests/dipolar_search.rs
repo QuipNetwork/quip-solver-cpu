@@ -340,7 +340,7 @@ fn invalid_requests_fail_admission() {
         )
     };
     let base = analytic(2);
-    assert!(Problem::new(base.clone(), Evidence::Analytic).is_ok());
+    let _ = Problem::new(base.clone(), Evidence::Analytic).expect("base request is valid");
 
     let mut r = base.clone();
     r.labels[0] = Some(0);
@@ -423,7 +423,8 @@ fn tampered(instance: &Instance, metadata: Vec<u8>, h: Vec<i32>) -> Instance {
 fn tampered_instances_fail_admission() {
     let instance = L3.instance(3);
     let bytes = L3.bytes();
-    assert!(Problem::for_instance(&bytes, &instance, Evidence::Analytic).is_ok());
+    let _ = Problem::for_instance(&bytes, &instance, Evidence::Analytic)
+        .expect("untampered instance passes admission");
     let region = instance.metadata().to_vec();
     // The last four bytes are the last pin id, and the four before are the
     // first pin id: swap them so the pins are out of order.

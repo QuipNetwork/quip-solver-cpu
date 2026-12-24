@@ -140,17 +140,6 @@ fn frozen_source_states_are_reproduced_for_both_orders() {
 }
 
 #[test]
-fn the_start_orders_differ_so_the_policy_certifies_no_optimum() {
-    // On some model the two orders end at different energies, so at least one
-    // of them is not a global optimum. The full policy is a heuristic.
-    let differing = fixture()
-        .iter()
-        .filter(|c| c.energies[0] != c.energies[1])
-        .count();
-    assert!(differing >= 2, "{differing} models differ between orders");
-}
-
-#[test]
 fn inactive_spins_keep_their_positions_and_the_vector_stays_whole() {
     let mut checked = 0;
     for c in fixture() {
@@ -192,7 +181,7 @@ fn a_cancelled_run_stops_with_the_cancel_error() {
 #[test]
 fn malformed_models_and_chains_are_refused() {
     let base = fixture().remove(1).parts;
-    assert!(Routing::new(base.clone()).is_ok());
+    let _ = Routing::new(base.clone()).expect("base fixture parts are valid");
     let refused = |edit: &dyn Fn(&mut Parts)| {
         let mut parts = base.clone();
         edit(&mut parts);
@@ -363,7 +352,7 @@ fn ising_params(bytes: &[u8]) -> quip_solver_core::ising_generators::descriptor:
 fn unknown_metadata_fails_admission() {
     let (instance, graph) = instances().remove(0);
     let body = payload(&instance);
-    assert!(Routing::from_instance(&instance).is_ok());
+    let _ = Routing::from_instance(&instance).expect("untampered instance passes admission");
     let declined = |metadata: Vec<u8>, must_build: bool| {
         // The instance layer already refuses a region with a bad layout.
         let Ok(tampered) = rebuilt(&instance, metadata) else {

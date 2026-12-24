@@ -491,7 +491,8 @@ fn malformed_boundaries_are_rejected_before_the_search() {
     for contract in [FLOW_V1, POLARITON_V1] {
         let (params, instances) = reference_instances(&contract, SIDE_2, 1);
         let instance = &instances[0];
-        assert!(LinkTask::from_instance(&contract, params, instance).is_ok());
+        let _ = LinkTask::from_instance(&contract, params, instance)
+            .expect("untampered reference instance parses");
         let (labels_at, _) = section(instance.metadata(), KIND_CHARGES).unwrap();
         let label = |v: usize| instance.metadata()[labels_at + 2 + v] as i8;
         let mut cases = vec![
@@ -562,8 +563,18 @@ fn malformed_boundaries_are_rejected_before_the_search() {
     // A task whose positions repeat, or whose labels do not fit, has no
     // kernel at all.
     let lattice = SquareLattice::new(2, Boundary::Open).unwrap();
-    assert!(LinkTask::new(lattice.clone(), vec![0; 12], vec![None; 9], None).is_err());
-    assert!(LinkTask::new(lattice, (0..12).collect(), vec![None; 8], None).is_err());
+    let repeated = LinkTask::new(lattice.clone(), vec![0; 12], vec![None; 9], None)
+        .expect_err("repeated link positions must be rejected");
+    assert!(
+        matches!(repeated, TaskError::Shape(_)),
+        "expected TaskError::Shape, got {repeated:?}"
+    );
+    let short_labels = LinkTask::new(lattice, (0..12).collect(), vec![None; 8], None)
+        .expect_err("mismatched label count must be rejected");
+    assert!(
+        matches!(short_labels, TaskError::Shape(_)),
+        "expected TaskError::Shape, got {short_labels:?}"
+    );
 }
 
 #[test]

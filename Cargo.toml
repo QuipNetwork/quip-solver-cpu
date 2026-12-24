@@ -6,6 +6,8 @@ description = "CPU Ising miners: simulated annealing and single-site Gibbs (v0.3
 license = "AGPL-3.0-or-later"
 repository = "https://gitlab.com/quip.network/quip-solver-cpu"
 rust-version = "1.97"
+keywords = ["ising", "simulated-annealing", "gibbs", "optimization", "mcmc"]
+categories = ["science", "algorithms"]
 
 [lib]
 name = "quip_solver_cpu"
@@ -14,21 +16,25 @@ path = "src/lib.rs"
 [[bin]]
 name = "quip-cpu-sa"
 path = "src/bin/quip_cpu_sa.rs"
+test = false
 
 [[bin]]
 name = "quip-cpu-gibbs"
 path = "src/bin/quip_cpu_gibbs.rs"
+test = false
 
 # Per-part timing of the scalar SA kernel. Production track: it is ungated
 # and ships with every release.
 [[bin]]
 name = "quip-cpu-bench"
 path = "src/bin/quip_cpu_bench.rs"
+test = false
 
 # Not feature-gated: discrete SB is the production track.
 [[bin]]
 name = "quip-cpu-sb"
 path = "src/bin/quip_cpu_sb.rs"
+test = false
 
 # Ballistic SB. Experimental track, so this target names itself here rather than
 # relying on automatic discovery under src/bin: a discovered target carries no
@@ -36,48 +42,56 @@ path = "src/bin/quip_cpu_sb.rs"
 [[bin]]
 name = "quip-cpu-bsb"
 path = "src/bin/quip_cpu_bsb.rs"
+test = false
 required-features = ["experimental"]
 
 # Heated discrete SB. Experimental track, gated for the same reason as bsb.
 [[bin]]
 name = "quip-cpu-hdsb"
 path = "src/bin/quip_cpu_hdsb.rs"
+test = false
 required-features = ["experimental"]
 
 # Heated ballistic SB. Experimental track, gated for the same reason as bsb.
 [[bin]]
 name = "quip-cpu-hbsb"
 path = "src/bin/quip_cpu_hbsb.rs"
+test = false
 required-features = ["experimental"]
 
 # Edge-of-chaos generalized bSB. Experimental track, gated for the same reason as bsb.
 [[bin]]
 name = "quip-cpu-gbsb"
 path = "src/bin/quip_cpu_gbsb.rs"
+test = false
 required-features = ["experimental"]
 
 # Edge-of-chaos control on the discrete coupling. Experimental track.
 [[bin]]
 name = "quip-cpu-gdsb"
 path = "src/bin/quip_cpu_gdsb.rs"
+test = false
 required-features = ["experimental"]
 
 # Tabu-enhanced dSB. Experimental track.
 [[bin]]
 name = "quip-cpu-tedsb"
 path = "src/bin/quip_cpu_tedsb.rs"
+test = false
 required-features = ["experimental"]
 
 # Replica-ring dSB. Experimental track.
 [[bin]]
 name = "quip-cpu-sbqa"
 path = "src/bin/quip_cpu_sbqa.rs"
+test = false
 required-features = ["experimental"]
 
 # Globally guided dSB. Experimental track.
 [[bin]]
 name = "quip-cpu-ggdsb"
 path = "src/bin/quip_cpu_ggdsb.rs"
+test = false
 required-features = ["experimental"]
 
 # Tabulated-threshold annealing. Experimental track, gated for the same reason
@@ -85,24 +99,28 @@ required-features = ["experimental"]
 [[bin]]
 name = "quip-cpu-fsa"
 path = "src/bin/quip_cpu_fsa.rs"
+test = false
 required-features = ["experimental"]
 
 # Multi-spin coded annealing. Experimental track.
 [[bin]]
 name = "quip-cpu-msa"
 path = "src/bin/quip_cpu_msa.rs"
+test = false
 required-features = ["experimental"]
 
 # Tensor network. Experimental track, gated for the same reason as bsb.
 [[bin]]
 name = "quip-cpu-mps"
 path = "src/bin/quip_cpu_mps.rs"
+test = false
 required-features = ["experimental"]
 
 # Mean-field annealing: the same kernel pinned to bond dimension 1.
 [[bin]]
 name = "quip-cpu-mfa"
 path = "src/bin/quip_cpu_mfa.rs"
+test = false
 required-features = ["experimental"]
 
 # BP-gauged tensor network on the problem graph. Experimental track, gated
@@ -110,62 +128,74 @@ required-features = ["experimental"]
 [[bin]]
 name = "quip-cpu-flatiron"
 path = "src/bin/quip_cpu_flatiron.rs"
+test = false
 required-features = ["experimental"]
 
 [[bin]]
 name = "quip-cpu-otsuka"
 path = "src/bin/quip_cpu_otsuka.rs"
+test = false
 required-features = ["experimental"]
 
 [[bin]]
 name = "quip-cpu-ice-sat"
 path = "src/bin/quip_cpu_ice_sat.rs"
+test = false
 required-features = ["experimental"]
 
 [[bin]]
 name = "quip-cpu-greedy"
 path = "src/bin/quip_cpu_greedy.rs"
+test = false
 required-features = ["experimental"]
 
 [[bin]]
 name = "quip-cpu-pairworm"
 path = "src/bin/quip_cpu_pairworm.rs"
+test = false
 required-features = ["experimental"]
 
 [[bin]]
 name = "quip-cpu-dimer"
 path = "src/bin/quip_cpu_dimer.rs"
+test = false
 required-features = ["experimental"]
 
 [[bin]]
 name = "quip-cpu-flow"
 path = "src/bin/quip_cpu_flow.rs"
+test = false
 required-features = ["experimental"]
 
 [[bin]]
 name = "quip-cpu-tileworm"
 path = "src/bin/quip_cpu_tileworm.rs"
+test = false
 required-features = ["experimental"]
 
 [[bin]]
 name = "quip-cpu-gadget-repair"
 path = "src/bin/quip_cpu_gadget_repair.rs"
+test = false
 required-features = ["experimental"]
 
 [[bin]]
 name = "quip-cpu-routing"
 path = "src/bin/quip_cpu_routing.rs"
+test = false
 required-features = ["experimental"]
 
 # Constrained loop search on the square-link families. Experimental track.
 [[bin]]
 name = "quip-cpu-flow-loops"
 path = "src/bin/quip_cpu_flow_loops.rs"
+test = false
 required-features = ["experimental"]
 
 [[bin]]
 name = "quip-cpu-dipolar"
 path = "src/bin/quip_cpu_dipolar.rs"
+test = false
 required-features = ["experimental"]
 
 # The experimental backends stay behind this feature, so a plain `cargo build`

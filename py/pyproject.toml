@@ -16,3 +16,6 @@ dev = ["pytest>=8"]
 [tool.maturin]
 module-name = "quip_msa"
 features = ["pyo3/extension-module"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["quip_msa", "helpers"]

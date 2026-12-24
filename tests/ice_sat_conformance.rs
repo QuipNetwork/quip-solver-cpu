@@ -75,33 +75,6 @@ fn the_command_line_declares_the_twisted_dimer_family() {
     }
 }
 
-#[tokio::test]
-async fn the_session_advertises_what_the_command_line_prints() {
-    let _guard = GATE.lock().await;
-    let caps = command_line_capabilities();
-    let report = drive_miner(BIN, &socket("caps")).await;
-    assert!(report.handshake_ok, "handshake failed");
-    let session = report
-        .capabilities_received
-        .as_ref()
-        .expect("a GetCapabilities answer");
-    assert_eq!(session.backend(), Backend::Cpu);
-    assert_eq!(session.algorithm(), Algorithm::Sat);
-    assert_eq!(session.solver_id, SOLVER_ID);
-    for (list, families) in [
-        ("generatedFamilies", &session.generated_families),
-        ("acceptedFamilies", &session.accepted_families),
-    ] {
-        let ids: Vec<&str> = families.iter().map(|f| f.family_id.as_str()).collect();
-        assert_eq!(ids, expected_family_ids(list), "{list}");
-        assert!(families.iter().all(|f| f.revisions == vec![1]), "{list}");
-    }
-    assert_eq!(
-        u64::from(session.max_nodes),
-        caps["maxNodes"].as_u64().unwrap()
-    );
-}
-
 /// The gate grades leases and explicit jobs against a real Kissat.
 #[tokio::test]
 #[ignore = "needs a real Kissat: set QUIP_KISSAT and run with --ignored"]
@@ -138,8 +111,28 @@ async fn the_family_gate_grades_the_binary_conformant_with_a_real_solver() {
 #[tokio::test]
 async fn plain_jobs_pass_the_session_conformance() {
     let _guard = GATE.lock().await;
+    let caps = command_line_capabilities();
     let report = drive_miner(BIN, &socket("plain")).await;
     assert!(report.handshake_ok, "handshake failed");
+    let session = report
+        .capabilities_received
+        .as_ref()
+        .expect("a GetCapabilities answer");
+    assert_eq!(session.backend(), Backend::Cpu);
+    assert_eq!(session.algorithm(), Algorithm::Sat);
+    assert_eq!(session.solver_id, SOLVER_ID);
+    for (list, families) in [
+        ("generatedFamilies", &session.generated_families),
+        ("acceptedFamilies", &session.accepted_families),
+    ] {
+        let ids: Vec<&str> = families.iter().map(|f| f.family_id.as_str()).collect();
+        assert_eq!(ids, expected_family_ids(list), "{list}");
+        assert!(families.iter().all(|f| f.revisions == vec![1]), "{list}");
+    }
+    assert_eq!(
+        u64::from(session.max_nodes),
+        caps["maxNodes"].as_u64().unwrap()
+    );
     for id in [
         &b"job-1"[..],
         b"job-2",

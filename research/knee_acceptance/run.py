@@ -17,17 +17,17 @@ from pathlib import Path
 from typing import Any
 
 # Set these before numpy loads its numerical libraries, including in the parent.
-THREAD_ENV = {
-    name: "1"
-    for name in (
+THREAD_ENV = dict.fromkeys(
+    (
         "OMP_NUM_THREADS",
         "OPENBLAS_NUM_THREADS",
         "MKL_NUM_THREADS",
         "RAYON_NUM_THREADS",
         "NUMEXPR_NUM_THREADS",
         "TOKIO_WORKER_THREADS",
-    )
-}
+    ),
+    "1",
+)
 os.environ.update(THREAD_ENV)
 
 import numpy as np  # noqa: E402

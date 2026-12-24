@@ -151,6 +151,15 @@ pub fn synthetic(n_nodes: usize, n_edges: usize, seed: u64) -> ModelSpec {
 }
 
 /// Parse a JSONL corpus into models; nonce-refs redraw against `topology`.
+///
+/// # Errors
+///
+/// Returns [`SourceError::Io`] if `path` cannot be read, [`SourceError::Parse`]
+/// if a line is not valid JSON, [`SourceError::Ambiguous`] if a line provides
+/// neither or both of `nonce` and `h_milli`, [`SourceError::MissingTopology`]
+/// if a nonce entry is present without `topology`, [`SourceError::BadNonce`] if
+/// a nonce is not 64 hex characters, or [`SourceError::Draw`] if redrawing
+/// coefficients from the nonce fails.
 pub fn from_jsonl(path: &Path, topology: Option<&Topology>) -> Result<Vec<ModelSpec>, SourceError> {
     let text = std::fs::read_to_string(path).map_err(|e| SourceError::Io(e.to_string()))?;
     let mut out = Vec::new();
@@ -409,5 +418,71 @@ mod tests {
         let specs = from_jsonl(&p, Some(&topo)).expect("redraw ignoring extra keys");
         assert_eq!(specs.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+        use proptest::test_runner::FileFailurePersistence;
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn parse_nonce_never_panics_on_arbitrary_input(s in ".*", line in 0usize..1000) {
+                let _ = parse_nonce(&s, line);
+            }
+
+            #[test]
+            fn parse_nonce_round_trips_valid_32_bytes(bytes in any::<[u8; 32]>()) {
+                let mut hex = String::with_capacity(64);
+                for b in bytes {
+                    use std::fmt::Write as _;
+                    let _ = write!(hex, "{b:02x}");
+                }
+                let parsed = parse_nonce(&hex, 1).expect("valid 64-char hex nonce");
+                prop_assert_eq!(parsed, bytes);
+            }
+
+            #[test]
+            fn parse_topology_spec_never_panics_on_arbitrary_input(s in ".*") {
+                let _ = parse_topology_spec(&s);
+            }
+
+            #[test]
+            fn parse_topology_spec_round_trips_valid_specs(
+                nodes in prop::collection::btree_set(0u32..500, 1..20)
+                    .prop_map(|s| s.into_iter().collect::<Vec<_>>()),
+                edge_pairs in prop::collection::vec((0usize..20, 0usize..20), 0..30),
+                allowed_h in prop::collection::vec(-2000i32..=2000, 1..5),
+                allowed_j in prop::collection::vec(-2000i32..=2000, 1..5),
+            ) {
+                let n = nodes.len();
+                let dense_edges: Vec<(usize, usize)> = edge_pairs
+                    .into_iter()
+                    .map(|(u, v)| (u % n, v % n))
+                    .collect();
+                let native_edges: Vec<[u32; 2]> = dense_edges
+                    .iter()
+                    .map(|&(u, v)| [nodes[u], nodes[v]])
+                    .collect();
+                let json = serde_json::json!({
+                    "nodes": nodes,
+                    "edges": native_edges,
+                    "allowed_h_milli": allowed_h,
+                    "allowed_j_milli": allowed_j,
+                })
+                .to_string();
+                let topo = parse_topology_spec(&json).expect("valid topology spec");
+                prop_assert_eq!(topo.n_nodes, n);
+                prop_assert_eq!(topo.n_edges, dense_edges.len());
+                prop_assert_eq!(topo.edges, dense_edges);
+                prop_assert_eq!(topo.allowed_h_milli, allowed_h);
+                prop_assert_eq!(topo.allowed_j_milli, allowed_j);
+            }
+        }
     }
 }

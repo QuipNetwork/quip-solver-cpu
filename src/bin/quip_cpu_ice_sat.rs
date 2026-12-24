@@ -29,8 +29,12 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    run(CPU_ICE_SAT_IDENTITY, &cli.common, || {
-        Ok(IceSatSampler::new(cli.kissat.clone(), cli.kissat_timeout_s))
+    let Cli {
+        common,
+        kissat,
+        kissat_timeout_s,
+    } = Cli::parse();
+    run(CPU_ICE_SAT_IDENTITY, &common, || {
+        Ok(IceSatSampler::new(kissat, kissat_timeout_s))
     })
 }

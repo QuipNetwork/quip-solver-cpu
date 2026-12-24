@@ -11,7 +11,8 @@ is the brief this implements.
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -43,7 +44,7 @@ def quality_outcome(qpu: float, cpu: float, tolerance: float) -> str:
     return "qpu" if qpu < cpu else "cpu"
 
 
-def quality_columns(qpu: float, cpu: float) -> Dict[str, str]:
+def quality_columns(qpu: float, cpu: float) -> dict[str, str]:
     """The three distinct quality columns of one paired comparison (task brief, step 2):
     exact software equality, numeric-tolerance sensitivity, and 0.5% materiality.
     Zero materiality is used only for the ``strict`` column here, never elsewhere.
@@ -55,14 +56,14 @@ def quality_columns(qpu: float, cpu: float) -> Dict[str, str]:
     }
 
 
-def tally_quality_outcomes(outcomes: Sequence[str]) -> Dict[str, int]:
+def tally_quality_outcomes(outcomes: Sequence[str]) -> dict[str, int]:
     """Win/tie/loss counts from a sequence of :func:`quality_outcome` results.
 
     Always returns every key, even at zero, so a caller never has to guess
     whether a missing key means zero or means the count was never computed
     (task brief, step 5: "every percentage prints its denominator").
     """
-    counts = {name: 0 for name in QUALITY_OUTCOMES}
+    counts = dict.fromkeys(QUALITY_OUTCOMES, 0)
     for outcome in outcomes:
         if outcome not in counts:
             raise ValueError(f"unknown quality outcome {outcome!r}")
@@ -95,7 +96,7 @@ def format_feasibility(feasible_count: int, returned_reads: int) -> str:
     return f"{feasible_count} / {returned_reads} ({percent_text}%)"
 
 
-def reconstructed_feasible_range(k_share: float, total: int, decimals: int = 4) -> Tuple[int, int]:
+def reconstructed_feasible_range(k_share: float, total: int, decimals: int = 4) -> tuple[int, int]:
     """The integer numerators out of ``total`` consistent with a share already
     rounded to ``decimals`` places (task brief, step 3: old CSV-only data records
     only a rounded share, never a raw count). A single value means the rounding
@@ -147,7 +148,7 @@ def _timing_label(record: Mapping[str, Any]) -> str:
     return CLEAN_SERIAL
 
 
-def summarize_arm(records: Sequence[Mapping[str, Any]], expected: Optional[int] = None) -> Dict[str, Any]:
+def summarize_arm(records: Sequence[Mapping[str, Any]], expected: int | None = None) -> dict[str, Any]:
     """The depth/quality/time summary of one (cell, kernel, sweeps) arm.
 
     Every record lands in exactly one bucket -- completed, unsupported, failed,
@@ -174,7 +175,7 @@ def summarize_arm(records: Sequence[Mapping[str, Any]], expected: Optional[int] 
     arm (``records=()``) is handled the same way as any other, with every
     count at zero rather than a crash.
     """
-    completed: List[Mapping[str, Any]] = []
+    completed: list[Mapping[str, Any]] = []
     unsupported = 0
     failed = 0
     nonfinite = 0
@@ -194,7 +195,7 @@ def summarize_arm(records: Sequence[Mapping[str, Any]], expected: Optional[int] 
     missing = max(0, expected - observed) if expected is not None else None
     best_energies = [float(r["best_energy"]) for r in completed]
 
-    wall_by_label: Dict[str, List[float]] = {}
+    wall_by_label: dict[str, list[float]] = {}
     for record in completed:
         wall = record.get("wall_s")
         if wall is not None:
@@ -220,7 +221,7 @@ def summarize_arm(records: Sequence[Mapping[str, Any]], expected: Optional[int] 
     }
 
 
-def lane_diversity(spins: np.ndarray) -> Dict[str, Any]:
+def lane_diversity(spins: np.ndarray) -> dict[str, Any]:
     """Unique states and pairwise Hamming distances for one reads-by-spins matrix."""
     states = np.asarray(spins)
     if states.ndim != 2:
@@ -231,7 +232,7 @@ def lane_diversity(spins: np.ndarray) -> Dict[str, Any]:
         for right in range(left + 1, len(states))
     ]
     return {
-        "unique_states": int(len(np.unique(states, axis=0))),
+        "unique_states": len(np.unique(states, axis=0)),
         "mean_pairwise_hamming": float(np.mean(distances)) if distances else None,
         "minimum_pairwise_hamming": min(distances) if distances else None,
     }
@@ -262,7 +263,7 @@ BOOTSTRAP_SEED = 20260922
 def bootstrap_paired_gap(
     gaps: Sequence[float], groups: Sequence[str],
     *, resamples: int = BOOTSTRAP_RESAMPLES, seed: int = BOOTSTRAP_SEED,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """The bootstrap interval of the median paired gap, resampled by GROUP, not
     by point (task brief, step 6: "group correlated portfolio inputs by
     snapshot"). Two gaps that share a group (e.g. two beta labels drawn from
@@ -281,8 +282,8 @@ def bootstrap_paired_gap(
             "point": float("nan"), "low": float("nan"), "high": float("nan"),
             "group_count": 0, "descriptive": True, "seed": seed, "resamples": resamples,
         }
-    by_group: Dict[str, List[float]] = {}
-    for gap, group in zip(gaps, groups):
+    by_group: dict[str, list[float]] = {}
+    for gap, group in zip(gaps, groups, strict=True):
         by_group.setdefault(group, []).append(float(gap))
     unique_groups = sorted(by_group)
     group_count = len(unique_groups)

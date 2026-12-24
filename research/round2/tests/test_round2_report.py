@@ -15,14 +15,12 @@ import json
 import math
 import re
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any
 
 import numpy as np
 import pytest
-
 import round2_metrics as metrics
 import round2_report as report
-
 
 # ============================================================ round2_metrics
 
@@ -275,7 +273,7 @@ def test_bootstrap_paired_gap_defaults_to_the_named_fixed_seed_constant():
 
 def _cpu_record(
     cell, nonce, kernel, sweeps, *,
-    best_energy: Optional[float] = -1.0, wall_s: Optional[float] = 1.0, exit_ok=True, unsupported=False,
+    best_energy: float | None = -1.0, wall_s: float | None = 1.0, exit_ok=True, unsupported=False,
 ):
     return {
         "schema": "round2-cpu-run-v1", "cell": cell, "nonce": nonce, "requested_kernel": kernel,
@@ -695,7 +693,7 @@ def test_next_test_section_does_not_count_the_derived_router_as_an_extra_measure
     routed = {**measured[1], "requested_kernel": "cpu-msa", "routed_kernel": "cpu-msa-f64"}
 
     lines = report.next_test_section(
-        ["native-pm1"], {"native-pm1": measured + [routed]}, None, "campaign",
+        ["native-pm1"], {"native-pm1": [*measured, routed]}, None, "campaign",
     )
     row = next(line for line in lines if line.startswith("| `native-pm1` |"))
 
@@ -774,7 +772,7 @@ def test_depth_quality_time_table_limits_timing_subset_worker_claim_to_that_sour
     assert "timing-subset records" not in other_source
 
 
-def _timing_record(mode: str, workers: int, cpu: int) -> Dict[str, Any]:
+def _timing_record(mode: str, workers: int, cpu: int) -> dict[str, Any]:
     return {"timing_mode": mode, "concurrent_workers": workers, "host": {"cpu": cpu}}
 
 
@@ -892,7 +890,7 @@ def test_lane_diversity_table_separates_seeded_and_cold_lanes_from_v2_samples(tm
 
 def _seeded_record(
     cell, nonce, source, *,
-    seeded: Optional[float] = -1.0, cold: Optional[float] = -1.0, exit_ok=True, unsupported=False,
+    seeded: float | None = -1.0, cold: float | None = -1.0, exit_ok=True, unsupported=False,
 ):
     return {
         "cell": cell, "nonce": nonce, "seed_source": source, "exit_ok": exit_ok, "unsupported": unsupported,
@@ -1390,7 +1388,7 @@ def test_bar_chart_value_label_never_overlaps_a_long_category_label():
     svg = report._bar_chart("Example chart", "", [(category, 0.0)], "captures planned")
     elements = _svg_text_elements(svg)
     category_x, _, category_text = next(e for e in elements if e[2] == category)
-    value_x, _, value_text = next(e for e in elements if e[2] == "0 captures planned")
+    value_x, _, _ = next(e for e in elements if e[2] == "0 captures planned")
     category_right_edge = category_x + report._text_width_estimate(category_text)
     assert value_x >= category_right_edge
 
@@ -1590,7 +1588,7 @@ def test_cpu_kernel_gap_table_pairs_by_model_not_by_median():
         _cpu_record("diamond-pm1", "bb", "cpu-sa", 512, best_energy=-8.0),
         _cpu_record("diamond-pm1", "bb", "cpu-msa-f64", 512, best_energy=-7.5),
     ]
-    for record, model_hash in zip(records, ["mh-a", "mh-a", "mh-b", "mh-b"]):
+    for record, model_hash in zip(records, ["mh-a", "mh-a", "mh-b", "mh-b"], strict=True):
         record["model_hash"] = model_hash
     lines = report.cpu_kernel_gap_table({"diamond-pm1": records}, kernels=("cpu-msa-f64",), depths=(512,))
     text = "\n".join(lines)
