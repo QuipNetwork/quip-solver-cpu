@@ -293,7 +293,7 @@ mod tests {
     }
 
     fn path_net(n: usize) -> NetGraph {
-        NetGraph::from_graph(&IsingGraph::new(
+        NetGraph::from(&IsingGraph::new(
             vec![0.0; n],
             vec![1.0; n - 1],
             (0..n - 1).map(|i| (i, i + 1)).collect(),
@@ -369,7 +369,7 @@ mod tests {
 
     #[test]
     fn a_graph_with_no_bonds_samples_from_the_site_weights_alone() {
-        let net = NetGraph::from_graph(&IsingGraph::new(vec![0.0, 0.0], vec![], vec![]));
+        let net = NetGraph::from(&IsingGraph::new(vec![0.0, 0.0], vec![], vec![]));
         let tensors = vec![
             SiteTensor {
                 phys: 2,
@@ -391,7 +391,7 @@ mod tests {
 
     #[test]
     fn degenerate_marginals_fall_back_to_a_fair_coin() {
-        let net = NetGraph::from_graph(&IsingGraph::new(vec![0.0], vec![], vec![]));
+        let net = NetGraph::from(&IsingGraph::new(vec![0.0], vec![], vec![]));
         let tensors = vec![SiteTensor {
             phys: 2,
             dims: vec![],

@@ -571,7 +571,8 @@ pub(crate) fn anneal_one_read_int(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sampler_core::{anneal_one_read, CpuGraph};
+    use crate::kernel_common::CpuGraph;
+    use crate::sampler_core::anneal_one_read;
     use quip_solver_core::beta::geometric_beta_schedule;
     use rand::SeedableRng;
 
@@ -606,7 +607,7 @@ mod tests {
         ] {
             let graph = unit_graph(24, seed, fields);
             let int = IntGraph::from_base(&graph).expect("unit couplings qualify");
-            let cpu = CpuGraph::from_base(&graph);
+            let cpu = CpuGraph::from(&graph);
             let betas = geometric_beta_schedule(0.05, 6.0, 64);
             let table = acceptance_table(&betas, int.row_len()).expect("short ladder");
             for read in 0..8u64 {
@@ -673,7 +674,7 @@ mod tests {
     fn max_field_bounds_the_reachable_effective_field() {
         let g = unit_graph(16, 11, &[-2.0, 2.0]);
         let int = IntGraph::from_base(&g).expect("unit couplings qualify");
-        let cpu = CpuGraph::from_base(&g);
+        let cpu = CpuGraph::from(&g);
         let mut rng = SmallRng::seed_from_u64(5);
         let betas = geometric_beta_schedule(0.05, 6.0, 8);
         let table = acceptance_table(&betas, int.row_len()).expect("short ladder");

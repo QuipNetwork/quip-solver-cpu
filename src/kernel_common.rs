@@ -31,8 +31,8 @@ pub(crate) struct CpuGraph {
     pub(crate) nbr_coup: Vec<f64>,
 }
 
-impl CpuGraph {
-    pub(crate) fn from_base(g: &IsingGraph) -> Self {
+impl From<&IsingGraph> for CpuGraph {
+    fn from(g: &IsingGraph) -> Self {
         let n = g.h.len();
         let mut deg = vec![0u32; n];
         for &(u, v) in g.edges.iter() {
@@ -77,7 +77,9 @@ impl CpuGraph {
             nbr_coup,
         }
     }
+}
 
+impl CpuGraph {
     /// Linear bias at `var`.
     #[inline]
     pub(crate) fn bias(&self, var: usize) -> f64 {
@@ -292,11 +294,11 @@ mod tests {
 
     #[test]
     fn cpu_graph_skips_self_loops_out_of_range_edges_and_defaults_short_j() {
-        let empty = CpuGraph::from_base(&IsingGraph::new(vec![], vec![1.0], vec![(0, 0)]));
+        let empty = CpuGraph::from(&IsingGraph::new(vec![], vec![1.0], vec![(0, 0)]));
         assert_eq!(empty.num_nodes(), 0);
         assert_eq!(empty.nbr_start, vec![0]);
 
-        let g = CpuGraph::from_base(&IsingGraph::new(
+        let g = CpuGraph::from(&IsingGraph::new(
             vec![0.5, -0.25, 1.0],
             vec![9.0, 9.0, 9.0, 2.0],
             vec![
@@ -345,7 +347,7 @@ mod tests {
 
     #[test]
     fn effective_field_and_apply_field_delta_stay_consistent() {
-        let g = CpuGraph::from_base(&IsingGraph::new(
+        let g = CpuGraph::from(&IsingGraph::new(
             vec![0.5, -1.0, 0.25],
             vec![2.0, -3.0],
             vec![(0, 1), (1, 2)],

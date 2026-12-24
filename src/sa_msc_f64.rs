@@ -16,7 +16,7 @@
 //! `Δ = -2 s_i (h_i + Σ_j J_ij s_j)`. The neighbour sum is accumulated per
 //! lane by adding `J_ij` with its sign bit flipped where the neighbour's lane
 //! bit is set (bit set means `s = -1`). Multiplying by `±1` is exact, so this
-//! matches a from-scratch [`crate::sampler_core::effective_field`]
+//! matches a from-scratch [`crate::kernel_common::effective_field`]
 //! recomputation for the same CSR neighbour order. The scalar hot loop instead
 //! reads an incrementally updated field cache, which can drift from that
 //! recomputation due to IEEE rounding.
@@ -56,11 +56,11 @@ use rand::{Rng, SeedableRng};
 use std::mem::size_of;
 
 use crate::coloring::Coloring;
-use crate::sa_msc::{MscState, LANES};
-use crate::sa_sampler::{read_rng, SeededStart};
-use crate::sampler_core::{
+use crate::kernel_common::{
     build_beta_schedule, build_seeded_beta_schedule, effective_sweeps_per_beta, CpuGraph,
 };
+use crate::sa_msc::{MscState, LANES};
+use crate::sa_sampler::{read_rng, SeededStart};
 use crate::{DEFAULT_MAX_EDGES, DEFAULT_MAX_NODES};
 
 /// Most reads one call may ask for.
@@ -383,7 +383,7 @@ pub(crate) fn sample_float_msa(
 
     let nodes = graph.h.len();
     let reads = params.num_reads;
-    let cpu = CpuGraph::from_base(graph);
+    let cpu = CpuGraph::from(graph);
     let colors = Coloring::new(&cpu);
     let seeds: &[Vec<i8>] = start.map_or(&[], |s| s.spins);
 
@@ -519,9 +519,9 @@ fn flip_mask(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel_common::{effective_field, CpuGraph};
     use crate::research::{sample_research, ResearchKernel};
     use crate::sa_sampler::SeededStart;
-    use crate::sampler_core::{effective_field, CpuGraph};
     use quip_solver_core::{CancelToken, IsingGraph, SampleParams};
     use rand::rngs::SmallRng;
     use rand::{Rng, SeedableRng};
@@ -601,7 +601,7 @@ mod tests {
         ];
         for (gi, graph) in graphs.iter().enumerate() {
             let n = graph.h.len();
-            let cpu = CpuGraph::from_base(graph);
+            let cpu = CpuGraph::from(graph);
             let words = all_states_packed(n);
             for var in 0..n {
                 let (nbrs, coups) = cpu.neighbors(var);
@@ -649,7 +649,7 @@ mod tests {
     fn masks_match_a_scalar_oracle_given_the_same_stream() {
         let n = 40;
         let graph = weighted_graph(n, 0.3, 7);
-        let cpu = CpuGraph::from_base(&graph);
+        let cpu = CpuGraph::from(&graph);
         let mut rng = SmallRng::seed_from_u64(11);
         let words: Vec<u64> = (0..n).map(|_| rng.gen()).collect();
         for _ in 0..200 {
@@ -693,7 +693,7 @@ mod tests {
             beta_range: Some((0.05, 3.0)),
             ..params(128, 3, 0x5A17)
         };
-        let cpu = CpuGraph::from_base(&graph);
+        let cpu = CpuGraph::from(&graph);
         let colors = Coloring::new(&cpu);
         let betas = build_beta_schedule(&graph, &params);
         let sweeps_per_beta = effective_sweeps_per_beta(params.num_sweeps, params.sweeps_per_beta);
@@ -927,7 +927,7 @@ mod tests {
     #[test]
     fn cancellation_after_allocation_stops_at_a_later_sweep_checkpoint() {
         let graph = weighted_graph(8, 0.5, 1);
-        let cpu = CpuGraph::from_base(&graph);
+        let cpu = CpuGraph::from(&graph);
         let colors = Coloring::new(&cpu);
         let params = SampleParams {
             sweeps_per_beta: 1,

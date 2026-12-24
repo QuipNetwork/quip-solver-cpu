@@ -230,7 +230,7 @@ impl Sampler for CpuSampler {
                 betas: config.wire_betas(params.num_sweeps),
             });
         }
-        Some(sampler_core::beta_ladder(graph, params))
+        Some(kernel_common::beta_ladder(graph, params))
     }
 
     /// Models to run concurrently.
@@ -269,7 +269,7 @@ impl Sampler for CpuSampler {
             let mut config = sa.write().unwrap_or_else(|e| e.into_inner());
             match config.resolve(backend_toml) {
                 Ok(resolved) => *config = resolved,
-                Err(error) => knee_sa::reject_config(&error),
+                Err(error) => cpu_config::reject_config(&error),
             }
         }
         apply_num_cpus_or_reject(&self.num_cpus, backend_toml);

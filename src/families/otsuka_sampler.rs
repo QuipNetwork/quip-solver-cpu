@@ -22,9 +22,8 @@ use quip_solver_core::{
 use super::otsuka::{
     anneal_population, AnnealError, Model, Motifs, OtsukaGraph, Schedule, Weights,
 };
-use crate::sampler_core::{
-    build_beta_schedule, effective_sweeps_per_beta, sample_ising, sample_ising_cancellable,
-};
+use crate::kernel_common::{build_beta_schedule, effective_sweeps_per_beta};
+use crate::sampler_core::{sample_ising, sample_ising_cancellable};
 use crate::{check_sample_size, run_job_pump, StreamKernelError};
 
 /// The stable id of this binary (FAM-60).
@@ -238,7 +237,7 @@ impl Sampler for OtsukaSampler {
     }
 
     fn beta_ladder(&self, graph: &IsingGraph, params: &SampleParams) -> Option<BetaLadder> {
-        Some(crate::sampler_core::beta_ladder(graph, params))
+        Some(crate::kernel_common::beta_ladder(graph, params))
     }
 
     fn accepts_family_metadata() -> bool {

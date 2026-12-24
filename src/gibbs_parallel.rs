@@ -134,7 +134,7 @@ impl GibbsConfig {
         if self.workers == 0 {
             return Err(ConfigError::NoWorkers);
         }
-        let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let available = crate::host_parallelism();
         if self.workers > available {
             return Err(ConfigError::Oversubscribed {
                 requested: self.workers,
@@ -291,7 +291,7 @@ pub fn sample_gibbs_parallel(
     params: &SampleParams,
     workers: usize,
 ) -> Vec<SamplerResult> {
-    let cpu = CpuGraph::from_base(graph);
+    let cpu = CpuGraph::from(graph);
     let coloring = Coloring::new(&cpu);
     sample_gibbs_colored(
         graph,
@@ -316,7 +316,7 @@ pub fn sample_gibbs_with(
     params: &SampleParams,
     config: &GibbsConfig,
 ) -> Result<Vec<SamplerResult>, ConfigError> {
-    let cpu = CpuGraph::from_base(graph);
+    let cpu = CpuGraph::from(graph);
     let coloring = Coloring::new(&cpu);
     if let Some(allowed) = config.max_colors {
         let needed = coloring.classes().len();
@@ -421,7 +421,7 @@ mod tests {
     #[test]
     fn output_is_independent_of_worker_count() {
         let g = ferro_ring(64);
-        let cpu = CpuGraph::from_base(&g);
+        let cpu = CpuGraph::from(&g);
         let coloring = Coloring::new(&cpu);
         let betas = vec![0.1, 0.5, 1.0, 2.0];
 
@@ -442,7 +442,7 @@ mod tests {
     #[test]
     fn every_spin_stays_pm1() {
         let g = ferro_ring(32);
-        let cpu = CpuGraph::from_base(&g);
+        let cpu = CpuGraph::from(&g);
         let coloring = Coloring::new(&cpu);
         let spins = atomics(&[1i8; 32]);
         gibbs_read(&cpu, &coloring, &[0.5, 1.5], 3, 7, 4, &spins);
@@ -455,7 +455,7 @@ mod tests {
     #[test]
     fn cold_ferromagnet_aligns() {
         let g = ferro_ring(128);
-        let cpu = CpuGraph::from_base(&g);
+        let cpu = CpuGraph::from(&g);
         let coloring = Coloring::new(&cpu);
         let spins = atomics(&[1i8; 128]);
         gibbs_read(&cpu, &coloring, &[8.0], 60, 5, 4, &spins);
@@ -473,7 +473,7 @@ mod tests {
     #[test]
     fn positive_bias_drives_spin_negative() {
         let g = IsingGraph::new(vec![2.0], vec![], vec![]);
-        let cpu = CpuGraph::from_base(&g);
+        let cpu = CpuGraph::from(&g);
         let coloring = Coloring::new(&cpu);
         let spins = atomics(&[1]);
         gibbs_read(&cpu, &coloring, &[6.0], 20, 11, 2, &spins);
@@ -534,7 +534,7 @@ mod tests {
     /// throughput rather than degrading it gently.
     #[test]
     fn oversubscription_is_refused() {
-        let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let available = crate::host_parallelism();
         let c = GibbsConfig {
             workers: available + 1,
             ..Default::default()
@@ -556,7 +556,7 @@ mod tests {
         assert_eq!(c.workers, DEFAULT_GIBBS_WORKERS);
         assert_eq!(c.parallelism, GibbsParallelism::Reads);
         assert_eq!(c.max_colors, None);
-        let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let available = crate::host_parallelism();
         if available >= DEFAULT_GIBBS_WORKERS {
             assert_eq!(c.validate(), Ok(()));
         } else {
@@ -617,7 +617,7 @@ mod tests {
     #[test]
     fn empty_graph_is_a_no_op() {
         let g = IsingGraph::new(vec![], vec![], vec![]);
-        let cpu = CpuGraph::from_base(&g);
+        let cpu = CpuGraph::from(&g);
         let coloring = Coloring::new(&cpu);
         let spins: Vec<AtomicI8> = Vec::new();
         gibbs_read(&cpu, &coloring, &[1.0], 2, 3, 4, &spins);

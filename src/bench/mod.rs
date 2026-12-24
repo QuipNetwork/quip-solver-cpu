@@ -30,7 +30,7 @@ use tracing_subscriber::prelude::*;
 use crate::bench::report::{build_report, ModelDescriptor, ReportInputs};
 use crate::bench::source::{from_jsonl, synthetic, ModelSpec, Topology};
 use crate::bench::timing::{with_active_agg, TimingAggregator, TimingLayer};
-use crate::sampler_core::{build_beta_schedule, effective_sweeps_per_beta};
+use crate::kernel_common::{build_beta_schedule, effective_sweeps_per_beta};
 use crate::{sample_ising, Algorithm, SampleParams};
 
 /// Where the bench pulls models from.

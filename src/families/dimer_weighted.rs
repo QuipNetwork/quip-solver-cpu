@@ -21,10 +21,10 @@ use rand::{Rng, SeedableRng};
 use std::fmt;
 
 use crate::coloring::Coloring;
+use crate::kernel_common::{build_beta_schedule, CpuGraph};
 use crate::sa_msc::{MscState, LANES};
 use crate::sa_msc_f64::MAX_READS;
 use crate::sa_sampler::read_rng;
-use crate::sampler_core::{build_beta_schedule, CpuGraph};
 
 mod ice;
 
@@ -516,7 +516,7 @@ fn anneal(
     method: Method,
     cancel: Option<(&CancelToken, Option<u64>)>,
 ) -> Result<(Vec<Vec<i8>>, IceLoopStats), DimerError> {
-    let coloring = Coloring::new(&CpuGraph::from_base(graph));
+    let coloring = Coloring::new(&CpuGraph::from(graph));
     let mut states = Vec::new();
     for read in (0..params.num_reads).step_by(LANES) {
         let mut rng = read_rng(params.seed, read);

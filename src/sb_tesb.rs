@@ -125,7 +125,7 @@ pub(crate) fn warm_up_columns(
     variant: SbVariant,
     cfg: TesbConfig,
 ) -> Vec<Vec<i8>> {
-    let g = SbGraph::from_base(graph);
+    let g = SbGraph::from(graph);
     warm_up_columns_on(&g, params, variant, cfg)
 }
 
@@ -150,7 +150,7 @@ pub fn sample_tesb(
     cfg: TesbConfig,
 ) -> Vec<SamplerResult> {
     let num_reads = params.num_reads.max(1);
-    let mut g = SbGraph::from_base(graph);
+    let mut g = SbGraph::from(graph);
     let m = g.num_particles();
     let n = g.num_nodes();
     if m == 0 {

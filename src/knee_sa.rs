@@ -1,7 +1,8 @@
 //! Sequential single-flip grain annealing with the glasssa knee schedule.
 
+use crate::kernel_common::{CpuGraph, SampleCancelled};
 use crate::sa_sampler::{coefficient_milli, read_rng, score};
-use crate::sampler_core::{anneal_one_read, CpuGraph, SampleCancelled};
+use crate::sampler_core::anneal_one_read;
 use crate::{CancelToken, IsingGraph, SampleParams, SamplerResult};
 use quip_solver_core::config::config_override;
 
@@ -142,16 +143,6 @@ impl SaScheduleConfig {
             .map(|k| self.beta_at(k as f64 / sweeps.saturating_sub(1).max(1) as f64) * 1000.0)
             .collect()
     }
-}
-
-#[expect(
-    clippy::exit,
-    clippy::print_stderr,
-    reason = "invalid schedule settings must refuse the handshake with exit 64"
-)]
-pub(crate) fn reject_config(error: &str) -> ! {
-    eprintln!("configuration error: {error}");
-    std::process::exit(64);
 }
 
 struct Model {
@@ -434,10 +425,7 @@ pub(crate) fn sample(
     checkpoint(cancel)?;
     let prepared = match Model::from_graph(graph) {
         Some(model) => Prepared::Integer(model),
-        None => Prepared::Float(
-            CpuGraph::from_base(graph),
-            config.wire_betas(params.num_sweeps),
-        ),
+        None => Prepared::Float(CpuGraph::from(graph), config.wire_betas(params.num_sweeps)),
     };
     let run = |read: usize| {
         checkpoint(cancel)?;
@@ -618,7 +606,7 @@ mod tests {
             seed: 83,
             ..Default::default()
         };
-        let cpu = CpuGraph::from_base(&g);
+        let cpu = CpuGraph::from(&g);
         let mut rng = read_rng(p.seed, 0);
         let expected = anneal_one_read(&cpu, &[0.001, 0.003], 1, &mut rng, None).unwrap();
         assert_eq!(

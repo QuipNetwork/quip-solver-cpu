@@ -23,10 +23,9 @@ use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use tracing::{info_span, trace_span};
 
-pub(crate) use crate::kernel_common::{
-    apply_field_delta, around, beta_ladder, build_beta_schedule, build_seeded_beta_schedule,
-    effective_field, effective_sweeps_per_beta, random_spins, sit_out_from_draw, spin_sign,
-    sweep_sit_out, CpuGraph, SampleCancelled, NO_SIT_OUT,
+use crate::kernel_common::{
+    apply_field_delta, around, build_beta_schedule, effective_field, effective_sweeps_per_beta,
+    random_spins, spin_sign, sweep_sit_out, CpuGraph, SampleCancelled, NO_SIT_OUT,
 };
 use crate::sa_int::{acceptance_table, anneal_one_read_int, IntGraph};
 
@@ -57,7 +56,7 @@ impl Kernel {
             .and_then(|g| acceptance_table(beta_schedule, g.row_len()).map(|t| (g, t)));
         match int {
             Some((g, table)) => Self::Int(g, table),
-            None => Self::Float(CpuGraph::from_base(graph)),
+            None => Self::Float(CpuGraph::from(graph)),
         }
     }
 }
@@ -325,6 +324,7 @@ pub(crate) fn sample_sa_scalar(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel_common::{build_seeded_beta_schedule, sit_out_from_draw};
     use proptest::prelude::*;
     use quip_solver_core::beta::geometric_beta_schedule;
     use quip_solver_core::BetaSchedule;
@@ -455,7 +455,7 @@ mod tests {
     #[test]
     fn field_cache_tracks_effective_field_across_flips() {
         let g = mixed4();
-        let cpu = CpuGraph::from_base(&g);
+        let cpu = CpuGraph::from(&g);
         let n = cpu.num_nodes();
         let mut spins = vec![1i8, -1, 1, -1];
         let mut heff: Vec<f64> = (0..n).map(|v| effective_field(v, &spins, &cpu)).collect();
@@ -481,7 +481,7 @@ mod tests {
     fn self_loops_are_skipped_and_do_not_corrupt_heff() {
         // Pure self-loop on a single node: field must stay 0 for any spin.
         let pure = IsingGraph::new(vec![0.0], vec![3.0], vec![(0, 0)]);
-        let pure_cpu = CpuGraph::from_base(&pure);
+        let pure_cpu = CpuGraph::from(&pure);
         assert!(
             pure_cpu.neighbors(0).0.is_empty(),
             "self-loop must not appear in CSR neighbor list"
@@ -491,7 +491,7 @@ mod tests {
 
         // Self-loop mixed with a real edge: only the real neighbor remains.
         let g = IsingGraph::new(vec![0.5, -0.25], vec![2.0, -1.0], vec![(0, 0), (0, 1)]);
-        let cpu = CpuGraph::from_base(&g);
+        let cpu = CpuGraph::from(&g);
         let (n0, c0) = cpu.neighbors(0);
         assert_eq!(n0, &[1]);
         assert_eq!(c0, &[-1.0]);
@@ -583,7 +583,7 @@ mod tests {
                 .map(|b| if b { 1i8 } else { -1i8 })
                 .collect();
             let g = IsingGraph::new(h, j, edges);
-            let cpu = CpuGraph::from_base(&g);
+            let cpu = CpuGraph::from(&g);
             let mut heff: Vec<f64> = (0..n)
                 .map(|v| effective_field(v, &spins, &cpu))
                 .collect();
@@ -654,7 +654,7 @@ mod tests {
         let n = 10;
         let edges: Vec<(usize, usize)> = (0..n - 1).map(|i| (i, i + 1)).collect();
         let g = IsingGraph::new(vec![0.0; n], vec![-1.0; n - 1], edges);
-        let cpu = CpuGraph::from_base(&g);
+        let cpu = CpuGraph::from(&g);
         let mut spins = vec![1i8, -1, 1, -1, 1, -1, 1, -1, 1, -1];
         polish_from(&mut spins, &cpu, 64);
         assert_eq!(
@@ -668,7 +668,7 @@ mod tests {
     fn polish_of_a_fields_only_problem_lands_on_the_exact_optimum() {
         let h = vec![0.7, -1.2, 0.3, -0.5, 2.0];
         let g = IsingGraph::new(h.clone(), vec![], vec![]);
-        let cpu = CpuGraph::from_base(&g);
+        let cpu = CpuGraph::from(&g);
         let mut spins = vec![1i8; 5];
         polish_from(&mut spins, &cpu, 8);
         let want: Vec<i8> = h
@@ -681,7 +681,7 @@ mod tests {
     #[test]
     fn polish_never_raises_the_energy_and_stops_at_a_local_minimum() {
         let g = mixed4();
-        let cpu = CpuGraph::from_base(&g);
+        let cpu = CpuGraph::from(&g);
         for start in 0..16u32 {
             let mut spins: Vec<i8> = (0..4)
                 .map(|i| if (start >> i) & 1 == 0 { 1i8 } else { -1 })
@@ -705,7 +705,7 @@ mod tests {
     #[test]
     fn polish_is_deterministic_and_respects_its_sweep_budget() {
         let g = mixed4();
-        let cpu = CpuGraph::from_base(&g);
+        let cpu = CpuGraph::from(&g);
         let run = |budget: usize| {
             let mut spins = vec![1i8, 1, 1, 1];
             polish_from(&mut spins, &cpu, budget);
@@ -721,13 +721,13 @@ mod tests {
     #[test]
     fn polish_is_safe_on_an_empty_graph_and_a_mismatched_length() {
         let empty = IsingGraph::new(vec![], vec![], vec![]);
-        let cpu = CpuGraph::from_base(&empty);
+        let cpu = CpuGraph::from(&empty);
         let mut none: Vec<i8> = Vec::new();
         polish_from(&mut none, &cpu, 8);
         assert!(none.is_empty());
 
         let g = mixed4();
-        let cpu = CpuGraph::from_base(&g);
+        let cpu = CpuGraph::from(&g);
         let mut short = vec![1i8, -1];
         polish_from(&mut short, &cpu, 8);
         assert_eq!(short, vec![1i8, -1], "a length mismatch must be a no-op");

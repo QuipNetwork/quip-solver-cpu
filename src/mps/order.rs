@@ -16,7 +16,7 @@ use quip_solver_core::IsingGraph;
 /// then reverses the result. Disconnected graphs restart at the lowest-degree
 /// unvisited vertex, which keeps each component in a contiguous block and the
 /// bond between components at 1. Self-loops and out-of-range edges are skipped,
-/// matching `CpuGraph::from_base` and `energy_milli`.
+/// matching `CpuGraph::from` and `energy_milli`.
 pub(crate) fn reverse_cuthill_mckee(n: usize, edges: &[(usize, usize)]) -> Vec<u32> {
     if n == 0 {
         return Vec::new();
@@ -83,7 +83,7 @@ pub(crate) fn bandwidth(slot: &[u32], edges: &[(usize, usize)]) -> usize {
 pub(crate) struct ChainProblem {
     /// `order[k]` is the original node at chain slot `k`. Spins come back by
     /// walking this: chain position `k` scores as node `order[k]`. The inverse
-    /// is a construction detail of `from_graph`, so it is not carried here.
+    /// is a construction detail of [`ChainProblem::from`], so it is not carried here.
     pub(crate) order: Vec<u32>,
     /// Couplings as `(low_slot, high_slot, j)`, sorted by ascending span.
     pub(crate) gates: Vec<(u32, u32, f64)>,
@@ -91,17 +91,17 @@ pub(crate) struct ChainProblem {
     pub(crate) h: Vec<f64>,
 }
 
-impl ChainProblem {
+impl From<&IsingGraph> for ChainProblem {
     /// Map a received problem onto the chain.
     ///
-    /// The defensive posture matches `CpuGraph::from_base` and `energy_milli`:
+    /// The defensive posture matches `CpuGraph::from` and `energy_milli`:
     /// self-loops and out-of-range edges are skipped, a `j` shorter than the
     /// edge list reads 0, and a zero coupling is dropped because its gate is
     /// the identity. Duplicate edges are kept and both gates are applied,
     /// because `energy_milli` sums both entries. Non-finite fields and
     /// couplings are dropped from the evolution, because `tanh` of a non-finite
     /// value poisons the whole state; scoring still sees the original values.
-    pub(crate) fn from_graph(g: &IsingGraph) -> Self {
+    fn from(g: &IsingGraph) -> Self {
         let n = g.h.len();
         let order = reverse_cuthill_mckee(n, &g.edges);
         let mut slot = vec![0u32; n];
@@ -138,7 +138,9 @@ impl ChainProblem {
         gates.sort_by_key(|&(a, b, _)| (b - a, a, b));
         Self { order, gates, h }
     }
+}
 
+impl ChainProblem {
     /// Sum of gate spans, the quantity the cost model scales with.
     pub(crate) fn span_sum(&self) -> u64 {
         self.gates.iter().map(|&(a, b, _)| u64::from(b - a)).sum()
@@ -304,7 +306,7 @@ mod tests {
             vec![1.0, -2.0, 0.75],
             vec![(0, 3), (3, 1), (1, 2)],
         );
-        let chain = ChainProblem::from_graph(&g);
+        let chain = ChainProblem::from(&g);
         assert_eq!(chain.order.len(), 4);
         let slot = inverse(&chain.order);
         for (node, &k) in slot.iter().enumerate() {
@@ -332,7 +334,7 @@ mod tests {
             vec![1.0, 1.0, 1.0, 1.0, 1.0],
             vec![(0, 7), (0, 1), (2, 6), (3, 4), (1, 3)],
         );
-        let chain = ChainProblem::from_graph(&g);
+        let chain = ChainProblem::from(&g);
         let spans: Vec<u32> = chain.gates.iter().map(|&(a, b, _)| b - a).collect();
         for w in spans.windows(2) {
             assert!(w[0] <= w[1], "gates not sorted by span: {spans:?}");
@@ -352,7 +354,7 @@ mod tests {
             vec![1.0, 2.0, 0.0, f64::INFINITY, -1.0, -1.0],
             vec![(0, 0), (1, 9), (2, 3), (0, 2), (1, 3), (1, 3), (0, 3)],
         );
-        let chain = ChainProblem::from_graph(&g);
+        let chain = ChainProblem::from(&g);
         // (0,0) self-loop, (1,9) out of range, (2,3) zero coupling,
         // (0,2) non-finite coupling, and (0,3) with a missing `j` all drop.
         // The duplicate (1,3) appears twice, both with coupling -1.
@@ -366,7 +368,7 @@ mod tests {
     #[test]
     fn an_empty_graph_produces_an_empty_chain() {
         let g = IsingGraph::new(vec![], vec![], vec![]);
-        let chain = ChainProblem::from_graph(&g);
+        let chain = ChainProblem::from(&g);
         assert!(chain.order.is_empty());
         assert!(chain.gates.is_empty());
         assert!(chain.h.is_empty());
@@ -376,7 +378,7 @@ mod tests {
     #[test]
     fn a_single_node_produces_one_slot_and_no_gates() {
         let g = IsingGraph::new(vec![-2.0], vec![3.0], vec![(0, 0)]);
-        let chain = ChainProblem::from_graph(&g);
+        let chain = ChainProblem::from(&g);
         assert_eq!(chain.order, vec![0]);
         assert_eq!(inverse(&chain.order), vec![0]);
         assert!(chain.gates.is_empty());

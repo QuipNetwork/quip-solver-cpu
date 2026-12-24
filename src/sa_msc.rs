@@ -81,8 +81,8 @@ use quip_solver_core::{CancelToken, SampleParams};
 use rand::{rngs::SmallRng, Rng, SeedableRng};
 
 use crate::coloring::Coloring;
+use crate::kernel_common::{sit_out_from_draw, SampleCancelled, NO_SIT_OUT};
 use crate::sa_int::{draw_threshold, fill_cuts, IntGraph};
-use crate::sampler_core::{sit_out_from_draw, SampleCancelled, NO_SIT_OUT};
 
 /// Replicas advanced by one word update.
 pub(crate) const LANES: usize = u64::BITS as usize;
@@ -285,7 +285,7 @@ pub(crate) fn anneal_words(
     let mut cut = vec![0; graph.max_field() + 1];
     let mut rng = SmallRng::seed_from_u64(params.seed ^ 0x5341_5F54_424C_4531);
     let sweeps_per_beta =
-        crate::sampler_core::effective_sweeps_per_beta(params.num_sweeps, params.sweeps_per_beta);
+        crate::kernel_common::effective_sweeps_per_beta(params.num_sweeps, params.sweeps_per_beta);
     for (beta_idx, &beta) in betas.iter().enumerate() {
         if let Some((guard, watermark)) = cancel {
             if guard.is_cancelled(watermark) {
@@ -666,7 +666,7 @@ mod tests {
         let graph = unit_graph(8, 1, &[0.0], 0.5);
         let int = IntGraph::from_base(&graph).expect("unit graph");
         let counts = bond_counts(&int).expect("small degree");
-        let colors = Coloring::new(&crate::sampler_core::CpuGraph::from_base(&graph));
+        let colors = Coloring::new(&crate::kernel_common::CpuGraph::from(&graph));
         let mut rng = SmallRng::seed_from_u64(1);
         let mut states = vec![MscState::random(8, &mut rng), MscState::random(8, &mut rng)];
         let before: Vec<_> = states.iter().map(|s| s.spin.clone()).collect();
@@ -813,7 +813,7 @@ mod tests {
         let graph = unit_graph(64, 6, &[0.0], 0.2);
         let int = IntGraph::from_base(&graph).unwrap();
         let counts = bond_counts(&int).unwrap();
-        let colors = Coloring::new(&crate::sampler_core::CpuGraph::from_base(&graph));
+        let colors = Coloring::new(&crate::kernel_common::CpuGraph::from(&graph));
         let same: Vec<i8> = (0..64).map(|i| if i % 2 == 0 { 1 } else { -1 }).collect();
         let seeds: Vec<&[i8]> = vec![same.as_slice(); LANES];
         let mut states = vec![MscState::seeded(

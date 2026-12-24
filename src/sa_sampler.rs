@@ -29,12 +29,13 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use crate::coloring::Coloring;
+use crate::kernel_common::SampleCancelled;
+use crate::kernel_common::{
+    build_beta_schedule, build_seeded_beta_schedule, effective_sweeps_per_beta, CpuGraph,
+};
 use crate::sa_int::{anneal_from, sweep_draws, threshold_draws, threshold_table_fits, IntGraph};
 use crate::sa_msc::{anneal_words, bond_counts, MscState, LANES};
-use crate::sampler_core::{
-    build_beta_schedule, build_seeded_beta_schedule, effective_sweeps_per_beta,
-    sample_ising_cancellable, CpuGraph, SampleCancelled,
-};
+use crate::sampler_core::sample_ising_cancellable;
 use crate::{run_stream_pump, CPU_ADAPT, DEFAULT_MAX_EDGES, DEFAULT_MAX_NODES};
 
 /// Backend identity for `quip-cpu-fsa` (tabulated-threshold annealing).
@@ -175,7 +176,7 @@ pub enum SaVariant {
 /// One immutable Welsh-Powell colouring, keyed by topology not by weights.
 ///
 /// Fields and coupling values are omitted: `Coloring::new` walks every
-/// topology edge, including zero couplings, through `CpuGraph::from_base`.
+/// topology edge, including zero couplings, through `CpuGraph::from`.
 #[derive(Debug)]
 struct CachedColoring {
     nodes: usize,
@@ -336,7 +337,7 @@ fn cached_coloring(
     let entry = Arc::new(CachedColoring {
         nodes,
         edges: graph.edges.clone(),
-        colors: Coloring::new(&CpuGraph::from_base(graph)),
+        colors: Coloring::new(&CpuGraph::from(graph)),
     });
     let previous = {
         let mut guard = lock_cached_coloring(cache);
@@ -416,7 +417,7 @@ fn anneal_int(
                     &hit.colors
                 }
                 None => {
-                    fresh = Coloring::new(&CpuGraph::from_base(graph));
+                    fresh = Coloring::new(&CpuGraph::from(graph));
                     &fresh
                 }
             };
@@ -438,7 +439,7 @@ fn anneal_int(
                 let mut rng = read_rng(params.seed, read);
                 // Drawn even for a seeded read, so the sweep draws that follow
                 // come from the same point in the stream as a cold read's.
-                let mut spins = crate::sampler_core::random_spins(int.num_nodes(), &mut rng);
+                let mut spins = crate::kernel_common::random_spins(int.num_nodes(), &mut rng);
                 if let Some(seed) = seeds.get(read) {
                     spins.clone_from(seed);
                 }
@@ -517,18 +518,14 @@ pub(crate) fn sample_unit_packed(
         None => build_beta_schedule(graph, params),
     };
     let seeds: &[Vec<i8>] = start.map_or(&[], |s| &s.spins[..s.spins.len().min(num_reads)]);
-    let colors = Coloring::new(&CpuGraph::from_base(graph));
+    let colors = Coloring::new(&CpuGraph::from(graph));
     let results = anneal_packed(int, counts, &colors, &betas, params, seeds, graph, cancel)?;
     Ok((results, betas))
 }
 
 /// Per-read random stream, seeded the same way `cpu-sa` seeds its reads.
 pub(crate) fn read_rng(base: u64, read_idx: usize) -> SmallRng {
-    SmallRng::seed_from_u64(
-        base.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .wrapping_add(read_idx as u64)
-            .wrapping_add(1),
-    )
+    SmallRng::seed_from_u64(crate::kernel_common::read_seed(base, read_idx))
 }
 
 pub(crate) fn score(spins: &[i8], graph: &IsingGraph) -> SamplerResult {
@@ -646,7 +643,7 @@ impl Sampler for SaSampler {
     }
 
     fn beta_ladder(&self, graph: &IsingGraph, params: &SampleParams) -> Option<BetaLadder> {
-        Some(crate::sampler_core::beta_ladder(graph, params))
+        Some(crate::kernel_common::beta_ladder(graph, params))
     }
 
     /// One model per core, the same shape as `CpuSampler::stream_width`.
@@ -902,7 +899,7 @@ mod tests {
             let t_setup = Instant::now();
             let int = IntGraph::from_base(&graph).expect("qualifies");
             let counts = bond_counts(&int).expect("degree within bounds");
-            let colors = Coloring::new(&CpuGraph::from_base(&graph));
+            let colors = Coloring::new(&CpuGraph::from(&graph));
             let betas = build_beta_schedule(&graph, &params);
             let setup_ns = t_setup.elapsed().as_nanos();
 

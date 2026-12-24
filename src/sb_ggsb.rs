@@ -201,7 +201,7 @@ pub fn sample_ggsb(
     cfg: GgsbConfig,
 ) -> Vec<SamplerResult> {
     let b = params.num_reads.max(1);
-    let g = SbGraph::from_base(graph);
+    let g = SbGraph::from(graph);
     let m = g.num_particles();
     let n = g.num_nodes();
     if m == 0 {

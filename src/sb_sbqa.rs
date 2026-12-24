@@ -160,7 +160,7 @@ pub fn sample_sbqa(
     cfg: SbqaConfig,
 ) -> Vec<SamplerResult> {
     let num_reads = params.num_reads.max(1);
-    let g = SbGraph::from_base(graph);
+    let g = SbGraph::from(graph);
     let m = g.num_particles();
     if m == 0 {
         return empty_reads(graph, num_reads);
@@ -315,7 +315,7 @@ mod tests {
     /// neighbour, whose own neighbours rest at zero, gains nothing.
     #[test]
     fn ring_force_pulls_momentum_toward_the_neighbours() {
-        let g = SbGraph::from_base(&IsingGraph::new(vec![0.0, 0.0], vec![], vec![]));
+        let g = SbGraph::from(&IsingGraph::new(vec![0.0, 0.0], vec![], vec![]));
         let xs = vec![vec![0.0, 0.0], vec![1.0, 1.0]];
         let coupled = xs.clone();
         let mut ys = vec![vec![0.0; 2]; 2];

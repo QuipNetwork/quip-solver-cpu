@@ -139,7 +139,7 @@ pub const GDSB: SbVariant = SbVariant {
 /// Per-particle neighbor lists in CSR layout, in `Real` precision.
 ///
 /// Built from the base [`IsingGraph`] with the same defensive posture as
-/// `sampler_core::CpuGraph`: edges out of range for `h.len()` are skipped,
+/// `kernel_common::CpuGraph`: edges out of range for `h.len()` are skipped,
 /// self-loops `(u, u)` are skipped, and couplings shorter than the edge list
 /// read 0.
 ///
@@ -169,8 +169,8 @@ pub(crate) struct SbGraph {
     pub(crate) c0: Real,
 }
 
-impl SbGraph {
-    pub(crate) fn from_base(g: &IsingGraph) -> Self {
+impl From<&IsingGraph> for SbGraph {
+    fn from(g: &IsingGraph) -> Self {
         let n = g.h.len();
         let mut deg = vec![0u32; n];
         for &(u, v) in g.edges.iter() {
@@ -239,7 +239,9 @@ impl SbGraph {
             c0,
         }
     }
+}
 
+impl SbGraph {
     pub(crate) fn num_nodes(&self) -> usize {
         self.h.len()
     }
@@ -594,7 +596,7 @@ fn sb_run_parallel(
 /// vector has length `num_nodes()`, matching the original graph.
 ///
 /// A float position of exactly zero maps to `+1`, matching the reference
-/// package's `positions >= 0` rule. `sampler_core::spin_sign` maps an `i8` zero
+/// package's `positions >= 0` rule. `kernel_common::spin_sign` maps an `i8` zero
 /// to `-1` instead. The two never meet: this is the only place SB crosses into
 /// `i8`, and it only ever writes ±1.
 pub(crate) fn gauge_fixed_spins(g: &SbGraph, x: &[Real]) -> Vec<i8> {
@@ -679,7 +681,7 @@ pub fn sample_sb_with_workers(
     workers: usize,
 ) -> Vec<SamplerResult> {
     let num_reads = params.num_reads.max(1);
-    let g = SbGraph::from_base(graph);
+    let g = SbGraph::from(graph);
     let n_step = params.num_sweeps.max(1);
     let heated = variant.gamma != 0.0;
     let m = g.num_particles();
@@ -719,7 +721,7 @@ pub(crate) fn sb_final_state_for_test(
     params: &SampleParams,
     variant: SbVariant,
 ) -> (Vec<Real>, Vec<Real>) {
-    let sb = SbGraph::from_base(graph);
+    let sb = SbGraph::from(graph);
     let m = sb.num_particles();
     let n_step = params.num_sweeps.max(1);
     let mut rng = SmallRng::seed_from_u64(read_seed(params.seed, 0));
@@ -811,7 +813,7 @@ mod tests {
     #[test]
     fn parallel_matches_sequential_bit_for_bit() {
         for g in [mixed4(), ring12(), mixed_random14()] {
-            let sb = SbGraph::from_base(&g);
+            let sb = SbGraph::from(&g);
             let m = sb.num_particles();
             for variant in ALL_VARIANTS {
                 let heated = variant.gamma != 0.0;
@@ -1057,7 +1059,7 @@ mod tests {
     #[test]
     fn final_positions_are_not_just_the_sign_of_the_initial_draw() {
         let g = mixed_random14();
-        let sb = SbGraph::from_base(&g);
+        let sb = SbGraph::from(&g);
         let m = sb.num_particles();
         let (x0, y0) = draw_initial_conditions(m, &mut SmallRng::seed_from_u64(31));
         let (mut x, mut y) = (x0.clone(), y0);
@@ -1283,7 +1285,7 @@ mod tests {
     #[test]
     fn heating_restores_momentum_after_a_wall_collision() {
         let g = IsingGraph::new(vec![0.0, 0.0], vec![-1.0], vec![(0, 1)]);
-        let sb = SbGraph::from_base(&g);
+        let sb = SbGraph::from(&g);
 
         let mut x_cold: Vec<Real> = vec![0.99, 0.99];
         let mut y_cold: Vec<Real> = vec![0.5, 0.5];
@@ -1314,7 +1316,7 @@ mod tests {
     #[test]
     fn gamma_zero_through_the_heated_path_is_byte_identical() {
         let g = mixed4();
-        let sb = SbGraph::from_base(&g);
+        let sb = SbGraph::from(&g);
         let m = sb.num_particles();
         let (x0, y0) = draw_initial_conditions(m, &mut SmallRng::seed_from_u64(9));
 
@@ -1354,7 +1356,7 @@ mod tests {
         assert_eq!(y.len(), 3);
         assert!(x.iter().all(|v| v.abs() <= 1.0), "walls must hold");
 
-        let sb = SbGraph::from_base(&g);
+        let sb = SbGraph::from(&g);
         let spins = gauge_fixed_spins(&sb, &x);
         let results = sample_sb(&g, &params, DSB);
         assert_eq!(
@@ -1411,7 +1413,7 @@ mod tests {
     /// fixture, which never takes this path.
     #[test]
     fn zero_control_through_the_controlled_path_tracks_the_scalar_pump() {
-        let g = SbGraph::from_base(&mixed4());
+        let g = SbGraph::from(&mixed4());
         let m = g.num_particles();
         let mut rng = SmallRng::seed_from_u64(9);
         let (x, y) = draw_initial_conditions(m, &mut rng);
@@ -1440,7 +1442,7 @@ mod tests {
     /// tolerated.
     #[test]
     fn edge_of_chaos_control_leaves_a_residual_restoring_force() {
-        let g = SbGraph::from_base(&mixed4());
+        let g = SbGraph::from(&mixed4());
         let m = g.num_particles();
         let mut rng = SmallRng::seed_from_u64(11);
         let (x, y) = draw_initial_conditions(m, &mut rng);
@@ -1462,7 +1464,7 @@ mod tests {
     /// relies on this so `beta = 0` reproduces plain SB.
     #[test]
     fn zero_scaled_extra_field_is_bit_identical() {
-        let g = SbGraph::from_base(&mixed4());
+        let g = SbGraph::from(&mixed4());
         let m = g.num_particles();
         let mut rng = SmallRng::seed_from_u64(5);
         let (x, y) = draw_initial_conditions(m, &mut rng);
@@ -1501,8 +1503,8 @@ mod tests {
     #[test]
     fn sb_graph_matches_cpu_graph_adjacency() {
         let g = adversarial();
-        let sb = SbGraph::from_base(&g);
-        let cpu = crate::sampler_core::CpuGraph::from_base(&g);
+        let sb = SbGraph::from(&g);
+        let cpu = crate::kernel_common::CpuGraph::from(&g);
         assert_eq!(sb.num_nodes(), cpu.num_nodes());
         for v in 0..sb.num_nodes() {
             let (sb_nodes, sb_coups) = sb.neighbors(v);
@@ -1517,7 +1519,7 @@ mod tests {
     /// and a missing coupling reads 0.0 rather than shifting the edge list.
     #[test]
     fn sb_graph_drops_self_loops_and_out_of_range_edges() {
-        let sb = SbGraph::from_base(&adversarial());
+        let sb = SbGraph::from(&adversarial());
         assert_eq!(sb.neighbors(0).0, &[1]);
         assert_eq!(sb.neighbors(0).1, &[-1.0]);
         assert_eq!(sb.neighbors(1).0, &[0, 2]);
@@ -1534,7 +1536,7 @@ mod tests {
     #[test]
     fn c0_matches_the_closed_form_with_the_ancilla() {
         let g = IsingGraph::new(vec![1.0, 0.0], vec![-1.0], vec![(0, 1)]);
-        let sb = SbGraph::from_base(&g);
+        let sb = SbGraph::from(&g);
         let want = 0.5 * 2.0f64.sqrt() / 4.0f64.sqrt();
         assert!(
             (f64::from(sb.c0) - want).abs() < 1e-6,
@@ -1552,9 +1554,9 @@ mod tests {
         let plain = IsingGraph::new(vec![0.0, 0.0], vec![-1.0], vec![(0, 1)]);
         let looped = IsingGraph::new(vec![0.0, 0.0], vec![-1.0, 50.0], vec![(0, 1), (1, 1)]);
         let ranged = IsingGraph::new(vec![0.0, 0.0], vec![-1.0, 50.0], vec![(0, 1), (0, 9)]);
-        let want = SbGraph::from_base(&plain).c0;
-        assert_eq!(SbGraph::from_base(&looped).c0, want);
-        assert_eq!(SbGraph::from_base(&ranged).c0, want);
+        let want = SbGraph::from(&plain).c0;
+        assert_eq!(SbGraph::from(&looped).c0, want);
+        assert_eq!(SbGraph::from(&ranged).c0, want);
     }
 
     /// Hypothesis: the zero guard covers every problem with no scale to
@@ -1562,12 +1564,11 @@ mod tests {
     /// never run on a zero denominator.
     #[test]
     fn c0_is_zero_when_the_problem_carries_no_scale() {
-        let empty = SbGraph::from_base(&IsingGraph::new(vec![], vec![], vec![]));
+        let empty = SbGraph::from(&IsingGraph::new(vec![], vec![], vec![]));
         assert_eq!(empty.c0, 0.0);
-        let all_zero =
-            SbGraph::from_base(&IsingGraph::new(vec![0.0, 0.0], vec![0.0], vec![(0, 1)]));
+        let all_zero = SbGraph::from(&IsingGraph::new(vec![0.0, 0.0], vec![0.0], vec![(0, 1)]));
         assert_eq!(all_zero.c0, 0.0);
-        let single = SbGraph::from_base(&IsingGraph::new(vec![0.0], vec![], vec![]));
+        let single = SbGraph::from(&IsingGraph::new(vec![0.0], vec![], vec![]));
         assert_eq!(single.c0, 0.0);
     }
 
@@ -1578,13 +1579,13 @@ mod tests {
     /// malformed job must not take down a mining session.
     #[test]
     fn c0_is_zero_for_non_finite_biases_or_couplings() {
-        let nan_bias = SbGraph::from_base(&IsingGraph::new(
+        let nan_bias = SbGraph::from(&IsingGraph::new(
             vec![f64::NAN, 0.0],
             vec![-1.0],
             vec![(0, 1)],
         ));
         assert_eq!(nan_bias.c0, 0.0);
-        let inf_coupling = SbGraph::from_base(&IsingGraph::new(
+        let inf_coupling = SbGraph::from(&IsingGraph::new(
             vec![0.0, 0.0],
             vec![f64::INFINITY],
             vec![(0, 1)],
@@ -1598,7 +1599,7 @@ mod tests {
     /// `c0` through the ancilla column.
     #[test]
     fn bias_only_graph_gets_a_positive_c0_through_the_ancilla() {
-        let sb = SbGraph::from_base(&IsingGraph::new(vec![1.0], vec![], vec![]));
+        let sb = SbGraph::from(&IsingGraph::new(vec![1.0], vec![], vec![]));
         assert!(sb.has_bias);
         assert!(
             sb.c0 > 0.0,
@@ -1611,7 +1612,7 @@ mod tests {
     #[test]
     fn zero_biases_mean_no_ancilla() {
         let g = IsingGraph::new(vec![0.0, 0.0], vec![-1.0], vec![(0, 1)]);
-        assert!(!SbGraph::from_base(&g).has_bias);
+        assert!(!SbGraph::from(&g).has_bias);
     }
 
     /// Hypothesis: the integrator constants are the paper values. The
@@ -1691,7 +1692,7 @@ mod tests {
             sweeps in 1usize..=64,
         ) {
             let g = graph_from_parts(n, h, edge_data);
-            let sb = SbGraph::from_base(&g);
+            let sb = SbGraph::from(&g);
             let m = sb.num_particles();
             let (mut x, mut y) =
                 draw_initial_conditions(m, &mut SmallRng::seed_from_u64(seed));
@@ -1723,7 +1724,7 @@ mod tests {
             // Force the ancilla to exist; a generated all-zero bias vector would
             // make this property vacuous and the shrinker drives toward zero.
             g.h[0] = 1.0;
-            let sb = SbGraph::from_base(&g);
+            let sb = SbGraph::from(&g);
             prop_assert!(sb.has_bias);
             let m = sb.num_particles();
             let (x0, y0) = draw_initial_conditions(m, &mut SmallRng::seed_from_u64(seed));

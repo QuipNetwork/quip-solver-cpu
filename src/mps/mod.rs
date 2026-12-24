@@ -14,7 +14,8 @@
 //! bounded by `MpsConfig::anneal_work_budget`, which is a function of the
 //! problem rather than of the clock, plus the pump's dequeue check.
 
-use crate::sampler_core::{polish_from, CpuGraph};
+use crate::kernel_common::CpuGraph;
+use crate::sampler_core::polish_from;
 use order::ChainProblem;
 use quip_protocol::scoring::energy_milli;
 use quip_solver_core::{IsingGraph, SampleParams, SamplerResult};
@@ -299,8 +300,8 @@ pub fn sample_ising_mps(
     }
 
     let (steps, polish_sweeps) = schedule::split_sweeps(params.num_sweeps);
-    let cpu = CpuGraph::from_base(graph);
-    let chain = ChainProblem::from_graph(graph);
+    let cpu = CpuGraph::from(graph);
+    let chain = ChainProblem::from(graph);
     let chi = select_chi(n, chain.span_sum(), steps, cfg);
     let annealed = match cfg.init {
         InitMode::Anneal => Some(anneal(&chain, graph, params, steps, chi, cfg)),
@@ -1077,7 +1078,7 @@ mod tests {
                 .map(|b| if b { 1i8 } else { -1i8 })
                 .collect();
             let g = IsingGraph::new(h, j, edges);
-            let chain = ChainProblem::from_graph(&g);
+            let chain = ChainProblem::from(&g);
 
             // Same configuration expressed in chain order.
             let chain_spins: Vec<i8> = chain
@@ -1110,7 +1111,7 @@ mod tests {
     #[test]
     fn the_anneal_at_chi_one_never_grows_a_bond() {
         let g = random_sparse(24, 60, 1111);
-        let chain = ChainProblem::from_graph(&g);
+        let chain = ChainProblem::from(&g);
         let state = anneal(&chain, &g, &params(8, 64, 5), 64, 1, &cfg(1));
         assert_eq!(
             state.max_bond(),
@@ -1159,7 +1160,7 @@ mod tests {
     #[test]
     fn the_bond_one_path_cannot_break_a_symmetry_but_solves_once_a_field_does() {
         let g = ferro_chain(32);
-        let chain = ChainProblem::from_graph(&g);
+        let chain = ChainProblem::from(&g);
         let state = anneal(&chain, &g, &params(16, 96, 79), 96, 1, &cfg(1));
         let plus = std::f64::consts::FRAC_1_SQRT_2;
         for k in 0..state.num_sites() {

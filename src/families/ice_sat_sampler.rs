@@ -336,7 +336,7 @@ impl Sampler for IceSatSampler {
     }
 
     fn beta_ladder(&self, graph: &IsingGraph, params: &SampleParams) -> Option<BetaLadder> {
-        Some(crate::sampler_core::beta_ladder(graph, params))
+        Some(crate::kernel_common::beta_ladder(graph, params))
     }
 
     fn accepts_family_metadata() -> bool {

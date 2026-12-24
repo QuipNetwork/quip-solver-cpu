@@ -77,7 +77,7 @@ mod tests {
     use quip_solver_core::IsingGraph;
 
     fn colored(g: &IsingGraph) -> (Coloring, CpuGraph) {
-        let cpu = CpuGraph::from_base(g);
+        let cpu = CpuGraph::from(g);
         (Coloring::new(&cpu), cpu)
     }
 
