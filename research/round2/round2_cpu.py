@@ -42,13 +42,13 @@ import queue
 import signal
 import sys
 import threading
+from collections.abc import Sequence
 from pathlib import Path
 from statistics import median
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-
-from quip_solver_dwave import regime_io, round2_io
+from typing import Any
 
 import round2_runner as runner
+from quip_solver_dwave import regime_io, round2_io
 
 SCRIPT_PATH = Path(__file__).resolve()
 DEFAULT_BUNDLES_ROOT = Path("/home/carback1/quip-data/regimes/round2/bundles")
@@ -60,28 +60,28 @@ ROUND1 = Path("/home/carback1/quip-data/regimes/round1")
 
 DEFAULT_CELLS = ["clique-portfolio", "cubic-dimer-pm1", "diamond-pm1", "native-125", "native-pm1"]
 
-def _load_index(bundles_root: Path) -> Dict[str, Any]:
+def _load_index(bundles_root: Path) -> dict[str, Any]:
     return json.loads((bundles_root / "index.json").read_text(encoding="utf-8"))
 
 
-def _parse_cpu_list(value: str) -> List[int]:
+def _parse_cpu_list(value: str) -> list[int]:
     return [int(x) for x in value.split(",") if x.strip()]
 
 
 # ------------------------------------------------------------- attempt-based paths
 
 
-def _base_name(job: "runner.CpuJob") -> str:
+def _base_name(job: runner.CpuJob) -> str:
     return f"{job.nonce}__{job.kernel}__{job.sweeps}__{job.repetition_kind}-{job.repetition_id}__{job.variant}"
 
 
-def _attempt_paths(out_dir: Path, job: "runner.CpuJob", attempt: int) -> Tuple[Path, Path]:
+def _attempt_paths(out_dir: Path, job: runner.CpuJob, attempt: int) -> tuple[Path, Path]:
     name = f"{_base_name(job)}__attempt{attempt}"
     cell_dir = out_dir / job.cell
     return cell_dir / f"{name}.json", cell_dir / f"{name}.npz"
 
 
-def _existing_attempts(out_dir: Path, job: "runner.CpuJob") -> List[int]:
+def _existing_attempts(out_dir: Path, job: runner.CpuJob) -> list[int]:
     """Every attempt number already on disk for ``job``, ascending. Never overwritten
     or deleted (review finding 3): a new attempt always gets the next number.
     """
@@ -98,8 +98,8 @@ def _existing_attempts(out_dir: Path, job: "runner.CpuJob") -> List[int]:
 
 
 def _read_validated_record(
-    record_path: Path, job: "runner.CpuJob", bundles_root: Path, identity: Dict[str, Any],
-) -> Dict[str, Any]:
+    record_path: Path, job: runner.CpuJob, bundles_root: Path, identity: dict[str, Any],
+) -> dict[str, Any]:
     """Read a record file, refusing (loudly) if its run key does not match this exact
     job under the CURRENT solver identity -- e.g. quip_msa was rebuilt since this
     attempt was written (review finding 5): resume must never silently mix builds.
@@ -117,7 +117,7 @@ def _read_validated_record(
 
 
 def _is_terminal(
-    record: Dict[str, Any], out_dir: Path, job: "runner.CpuJob", attempt: int, *, hard_deadline_s: float,
+    record: dict[str, Any], out_dir: Path, job: runner.CpuJob, attempt: int, *, hard_deadline_s: float,
 ) -> bool:
     """Whether the latest attempt on disk means no further attempt is needed by default.
 
@@ -144,8 +144,8 @@ def _is_terminal(
 
 
 def resolve_run(
-    out_dir: Path, job: "runner.CpuJob", bundles_root: Path, identity: Dict[str, Any], hard_deadline_s: float,
-) -> Tuple[Optional[Dict[str, Any]], int]:
+    out_dir: Path, job: runner.CpuJob, bundles_root: Path, identity: dict[str, Any], hard_deadline_s: float,
+) -> tuple[dict[str, Any] | None, int]:
     """``(existing_terminal_record_or_None, attempt_number_to_use)`` for ``job``, given
     the hard deadline THIS run would use for it (see :func:`_is_terminal`).
     """
@@ -160,11 +160,11 @@ def resolve_run(
     return None, latest + 1
 
 
-def _is_contaminated_and_terminal(record: Dict[str, Any]) -> bool:
+def _is_contaminated_and_terminal(record: dict[str, Any]) -> bool:
     return bool(record.get("exit_ok")) and bool((record.get("host") or {}).get("contaminated"))
 
 
-def _default_hard_deadline(bundles_root: Path, job: "runner.CpuJob") -> float:
+def _default_hard_deadline(bundles_root: Path, job: runner.CpuJob) -> float:
     _manifest, arrays = round2_io.read_bundle(bundles_root / job.cell / job.nonce)
     return runner.estimate_hard_deadline_s(job.sweeps, len(arrays["h"]), job.reads)
 
@@ -265,12 +265,12 @@ def cmd_run_one(args: argparse.Namespace) -> int:
 
 
 def _run_one_job(
-    job: "runner.CpuJob", bundles_root: Path, out_dir: Path, cpu: Optional[int], attempt: int,
-    identity: Dict[str, Any], hard_deadline_s_override: Optional[float],
+    job: runner.CpuJob, bundles_root: Path, out_dir: Path, cpu: int | None, attempt: int,
+    identity: dict[str, Any], hard_deadline_s_override: float | None,
     *, concurrent_workers: int = 1,
-    registry: Optional["runner.ActiveProcesses"] = None,
-    cancelled_event: Optional["threading.Event"] = None,
-) -> Dict[str, Any]:
+    registry: runner.ActiveProcesses | None = None,
+    cancelled_event: threading.Event | None = None,
+) -> dict[str, Any]:
     """Spawn exactly one fresh, pinned ``run-one`` subprocess for ``job``'s given
     ``attempt``, and return its record -- persisting a fallback record if the
     subprocess was killed before it could write anything at all (review finding 1).
@@ -353,9 +353,9 @@ def _run_one_job(
 
 
 def _jobs_needing_a_run(
-    jobs: List["runner.CpuJob"], bundles_root: Path, out_dir: Path, identity: Dict[str, Any],
-    *, hard_deadline_s: Optional[float], repeat_contaminated: bool,
-) -> Tuple[List[Tuple["runner.CpuJob", int]], List[Dict[str, Any]]]:
+    jobs: list[runner.CpuJob], bundles_root: Path, out_dir: Path, identity: dict[str, Any],
+    *, hard_deadline_s: float | None, repeat_contaminated: bool,
+) -> tuple[list[tuple[runner.CpuJob, int]], list[dict[str, Any]]]:
     """``(to_run, already_done)``: which ``(job, attempt)`` pairs still need a fresh
     subprocess this pass, and the already-terminal records to report as-is.
 
@@ -370,8 +370,8 @@ def _jobs_needing_a_run(
     already clean) is left untouched. Earlier attempts are never overwritten or
     deleted (review finding 3).
     """
-    to_run: List[Tuple["runner.CpuJob", int]] = []
-    already_done: List[Dict[str, Any]] = []
+    to_run: list[tuple[runner.CpuJob, int]] = []
+    already_done: list[dict[str, Any]] = []
     for job in jobs:
         job_hard_deadline_s = hard_deadline_s if hard_deadline_s is not None else _default_hard_deadline(
             bundles_root, job,
@@ -395,9 +395,9 @@ def _jobs_needing_a_run(
 
 
 def _run_jobs_serial(
-    to_run: List[Tuple["runner.CpuJob", int]], bundles_root: Path, out_dir: Path, cpu: Optional[int],
-    identity: Dict[str, Any], hard_deadline_s: Optional[float], *, concurrent_workers: int = 1,
-) -> List[Dict[str, Any]]:
+    to_run: list[tuple[runner.CpuJob, int]], bundles_root: Path, out_dir: Path, cpu: int | None,
+    identity: dict[str, Any], hard_deadline_s: float | None, *, concurrent_workers: int = 1,
+) -> list[dict[str, Any]]:
     """Run every ``(job, attempt)`` pair one at a time, each in its own fresh,
     pinned subprocess. This is the path both a plain ``--workers 1`` run and
     the timing subset take (review, minor 9 -- an earlier docstring here
@@ -406,7 +406,7 @@ def _run_jobs_serial(
     passes exactly one CPU, so ``concurrent_workers`` defaults to, and stays,
     1, an honest label for a genuinely single-worker run either way.
     """
-    records: List[Dict[str, Any]] = []
+    records: list[dict[str, Any]] = []
     for i, (job, attempt) in enumerate(to_run, 1):
         record = _run_one_job(
             job, bundles_root, out_dir, cpu, attempt, identity, hard_deadline_s,
@@ -421,9 +421,9 @@ def _run_jobs_serial(
 
 
 def _run_jobs_parallel(
-    to_run: List[Tuple["runner.CpuJob", int]], bundles_root: Path, out_dir: Path, cpus: Sequence[int],
-    identity: Dict[str, Any], hard_deadline_s: Optional[float],
-) -> List[Dict[str, Any]]:
+    to_run: list[tuple[runner.CpuJob, int]], bundles_root: Path, out_dir: Path, cpus: Sequence[int],
+    identity: dict[str, Any], hard_deadline_s: float | None,
+) -> list[dict[str, Any]]:
     """Run every ``(job, attempt)`` pair through a pool of ``len(cpus)`` worker
     threads, one physical core each, one job at a time per worker.
 
@@ -439,14 +439,14 @@ def _run_jobs_parallel(
     the main thread too, so the caller's own exit reflects the cancellation.
     """
     workers = len(cpus)
-    job_queue: "queue.Queue[Tuple[runner.CpuJob, int]]" = queue.Queue()
+    job_queue: queue.Queue[tuple[runner.CpuJob, int]] = queue.Queue()
     for item in to_run:
         job_queue.put(item)
     total = job_queue.qsize()
 
-    records: List[Dict[str, Any]] = []
+    records: list[dict[str, Any]] = []
     records_lock = threading.Lock()
-    worker_errors: List[BaseException] = []
+    worker_errors: list[BaseException] = []
     registry = runner.ActiveProcesses()
     cancelled = threading.Event()
 
@@ -509,9 +509,9 @@ def _run_jobs_parallel(
 
 
 def _run_jobs(
-    jobs: List["runner.CpuJob"], bundles_root: Path, out_dir: Path, cpus: Sequence[Optional[int]],
-    *, hard_deadline_s: Optional[float] = None, repeat_contaminated: bool = False,
-) -> List[Dict[str, Any]]:
+    jobs: list[runner.CpuJob], bundles_root: Path, out_dir: Path, cpus: Sequence[int | None],
+    *, hard_deadline_s: float | None = None, repeat_contaminated: bool = False,
+) -> list[dict[str, Any]]:
     """Run every job in ``jobs``, each in its own fresh, pinned subprocess, over
     ``len(cpus)`` workers (1 for a serial run, more for a parallel one).
     """
@@ -531,10 +531,10 @@ def _run_jobs(
     return records
 
 
-def _summarize(records: List[Dict[str, Any]]) -> None:
-    by_cell: Dict[str, List[float]] = {}
+def _summarize(records: list[dict[str, Any]]) -> None:
+    by_cell: dict[str, list[float]] = {}
     contaminated = 0
-    unsupported: List[Tuple[str, str, str]] = []
+    unsupported: list[tuple[str, str, str]] = []
     for record in records:
         if record.get("wall_s") is not None:
             by_cell.setdefault(record["cell"], []).append(record["wall_s"])
@@ -604,7 +604,7 @@ def cmd_captured(args: argparse.Namespace) -> int:
 
 def cmd_estimate(args: argparse.Namespace) -> int:
     pilot_root = Path(args.pilot_root)
-    pilot_wall_s: Dict[Tuple[str, int], List[float]] = {}
+    pilot_wall_s: dict[tuple[str, int], list[float]] = {}
     for record_path in sorted(pilot_root.glob("*/*.json")):
         record = json.loads(record_path.read_text(encoding="utf-8"))
         if record.get("wall_s") is None or record.get("unsupported"):
@@ -802,7 +802,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     return args.func(args)
 

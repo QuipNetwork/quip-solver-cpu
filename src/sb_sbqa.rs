@@ -27,7 +27,7 @@ use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
 use crate::sb_core::{
-    draw_initial_conditions, gauge_fixed_spins, pump, read_seed, Real, SbGraph, A0, DT,
+    draw_initial_conditions, empty_reads, gauge_fixed_spins, pump, read_seed, Real, SbGraph, A0, DT,
 };
 
 /// Salt on the job seed for the per-ring `(beta, alpha)` draw.
@@ -160,16 +160,10 @@ pub fn sample_sbqa(
     cfg: SbqaConfig,
 ) -> Vec<SamplerResult> {
     let num_reads = params.num_reads.max(1);
-    let g = SbGraph::from_base(graph);
+    let g = SbGraph::from(graph);
     let m = g.num_particles();
     if m == 0 {
-        let energy = energy_milli(&[], &graph.h, &graph.j, &graph.edges);
-        return (0..num_reads)
-            .map(|_| SamplerResult {
-                spins: Vec::new(),
-                energy_milli: energy,
-            })
-            .collect();
+        return empty_reads(graph, num_reads);
     }
     let n_step = params.num_sweeps.max(1);
     let mut out = Vec::with_capacity(num_reads);
@@ -321,7 +315,7 @@ mod tests {
     /// neighbour, whose own neighbours rest at zero, gains nothing.
     #[test]
     fn ring_force_pulls_momentum_toward_the_neighbours() {
-        let g = SbGraph::from_base(&IsingGraph::new(vec![0.0, 0.0], vec![], vec![]));
+        let g = SbGraph::from(&IsingGraph::new(vec![0.0, 0.0], vec![], vec![]));
         let xs = vec![vec![0.0, 0.0], vec![1.0, 1.0]];
         let coupled = xs.clone();
         let mut ys = vec![vec![0.0; 2]; 2];

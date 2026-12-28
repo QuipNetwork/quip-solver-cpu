@@ -32,7 +32,7 @@ use quip_solver_core::{
 };
 
 use super::greedy::{natural_moves, DescentError, Greedy, MoveSources};
-use super::sampler::{greedy_reads, into_result, job_ising, job_structure, random_states, Failure};
+use super::sampler::{greedy_reads, job_ising, job_structure, random_states};
 use super::tile_worm::{
     schedule_tiles, Policy, TileCounts, TileReport, TileSpec, TileWorm, Work, CHARGE_POLICY,
     FIELD_POLICY,
@@ -79,6 +79,22 @@ const ACCEPTED: &[FamilyClaim] = &[
 const TILES_SECTION: u16 = 1;
 
 /// The tile worm postprocess, with the greedy descent for other jobs.
+///
+/// # Examples
+///
+/// ```
+/// use quip_solver_cpu::{IsingGraph, SampleParams, TileWormSampler};
+/// use quip_solver_core::{SampleError, Sampler};
+///
+/// # fn main() -> Result<(), SampleError> {
+/// let sampler = TileWormSampler::new();
+/// let graph = IsingGraph::new(vec![0.0, 0.0], vec![-1.0], vec![(0, 1)]);
+/// let params = SampleParams { num_reads: 2, seed: 1, ..Default::default() };
+/// let results = sampler.sample(&graph, &params)?;
+/// assert_eq!(results.len(), 2);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Default)]
 pub struct TileWormSampler {
     /// 0 means use host parallelism.
@@ -201,7 +217,7 @@ fn job_reads(
     starts: Option<&[Vec<i8>]>,
     family: Option<&FamilyContext>,
     cancel: Option<(&CancelToken, Option<u64>)>,
-) -> Result<Vec<SamplerResult>, Failure> {
+) -> Result<Vec<SamplerResult>, StreamKernelError> {
     let selected = family.and_then(|f| {
         policy_for(f.family_id(), f.revision(), f.params()).map(|policy| (f, policy))
     });
@@ -209,7 +225,7 @@ fn job_reads(
         Some((family, policy)) => {
             let fields = policy == FIELD_POLICY;
             let tiles = instance_tiles(graph, family.instance(), fields)
-                .map_err(|e| Failure::Rejected(SampleError::Declined(e)))?;
+                .map_err(StreamKernelError::declined)?;
             tile_reads(graph, params, starts, &tiles, policy, cancel)
         }
         None => greedy_reads(graph, params, starts, &job_structure(graph, family), cancel),
@@ -224,11 +240,10 @@ fn tile_reads(
     tiles: &[[u32; 4]],
     policy: Policy,
     cancel: Option<(&CancelToken, Option<u64>)>,
-) -> Result<Vec<SamplerResult>, Failure> {
-    let declined =
-        |e: &dyn std::fmt::Display| Failure::Rejected(SampleError::Declined(e.to_string()));
+) -> Result<Vec<SamplerResult>, StreamKernelError> {
+    let declined = |e: &dyn std::fmt::Display| StreamKernelError::declined(e.to_string());
     let spec = TileSpec::parse(policy.spec).map_err(|e| declined(&e))?;
-    let ising = job_ising(graph).map_err(Failure::Rejected)?;
+    let ising = job_ising(graph).map_err(StreamKernelError::Reject)?;
     // The tile metadata is checked before any state is touched.
     let worm = TileWorm::new(&ising, tiles, &spec).map_err(|e| declined(&e))?;
     let sources = MoveSources {
@@ -255,8 +270,10 @@ fn tile_reads(
     let out =
         schedule_tiles(&greedy, &worm, &starts, params.seed, work, cancel).map_err(
             |e| match e {
-                DescentError::Cancelled => Failure::Cancelled,
-                other => declined(&other),
+                DescentError::Cancelled => StreamKernelError::Cancelled,
+                other @ (DescentError::Length
+                | DescentError::Value { .. }
+                | DescentError::Empty) => declined(&other),
             },
         )?;
     let energy = |s: &[i8]| energy_milli(s, &graph.h, &graph.j, &graph.edges);
@@ -311,7 +328,7 @@ impl Sampler for TileWormSampler {
         params: &SampleParams,
     ) -> Result<Vec<SamplerResult>, SampleError> {
         check_sample_size(graph.h.len(), graph.edges.len())?;
-        into_result(job_reads(graph, params, None, None, None))
+        job_reads(graph, params, None, None, None).map_err(StreamKernelError::into_sample_error)
     }
 
     fn accepts_warm_start() -> bool {
@@ -325,7 +342,8 @@ impl Sampler for TileWormSampler {
         warm: &WarmStart,
     ) -> Result<Vec<SamplerResult>, SampleError> {
         check_sample_size(graph.h.len(), graph.edges.len())?;
-        into_result(job_reads(graph, params, Some(&warm.spins), None, None))
+        job_reads(graph, params, Some(&warm.spins), None, None)
+            .map_err(StreamKernelError::into_sample_error)
     }
 
     fn accepts_family_metadata() -> bool {
@@ -341,7 +359,8 @@ impl Sampler for TileWormSampler {
     ) -> Result<Vec<SamplerResult>, SampleError> {
         check_sample_size(graph.h.len(), graph.edges.len())?;
         let starts = warm.map(|w| w.spins.as_slice());
-        into_result(job_reads(graph, params, starts, Some(family), None))
+        job_reads(graph, params, starts, Some(family), None)
+            .map_err(StreamKernelError::into_sample_error)
     }
 
     fn declaration() -> Declaration {
@@ -357,14 +376,11 @@ impl Sampler for TileWormSampler {
     }
 
     fn declared_stream_width() -> u32 {
-        u32::try_from(crate::host_parallelism()).unwrap_or(u32::MAX)
+        crate::default_declared_stream_width()
     }
 
     fn apply_config(&self, backend_toml: &str) {
-        if let Err(e) = crate::apply_num_cpus(&self.num_cpus, backend_toml) {
-            tracing::error!(error = %e, "cpu num_cpus rejected");
-            crate::reject_num_cpus(e);
-        }
+        crate::apply_num_cpus_or_reject(&self.num_cpus, backend_toml);
     }
 
     /// Every job comes through here, because the sampler accepts warm starts
@@ -384,16 +400,11 @@ impl Sampler for TileWormSampler {
                     .map_err(StreamKernelError::Reject)?;
                 let guard = Some((token, job.job.watermark));
                 let starts = job.warm_start.as_ref().map(|w| w.spins.as_slice());
-                job_reads(graph, params, starts, job.family.as_ref(), guard).map_err(|failure| {
-                    match failure {
-                        Failure::Rejected(error) => StreamKernelError::Reject(error),
-                        Failure::Cancelled => StreamKernelError::Cancelled,
-                    }
-                })
+                job_reads(graph, params, starts, job.family.as_ref(), guard)
             },
             jobs,
             out,
-            cancel,
+            &cancel,
         );
     }
 }
@@ -404,10 +415,10 @@ mod tests {
         check_fields, instance_tiles, parse_tiles, policy_for, tile_reads, TileWormSampler,
         CHARGE_PARAMS, FIELD_PARAMS,
     };
-    use crate::postprocess::sampler::Failure;
     use crate::postprocess::tile_worm::{
         Policy, CHARGE_POLICY, CHARGE_SPEC, FIELD_POLICY, FIELD_SPEC, TILE_BUDGET_SECONDS,
     };
+    use crate::StreamKernelError;
     use quip_solver_conformance::families::{export_instances, reference_revision};
     use quip_solver_core::families::FamilyTable;
     use quip_solver_core::ising_generators::descriptor::Contract;
@@ -552,17 +563,23 @@ mod tests {
             let (instance, graph) = reference_job(contract);
             let mut changed = graph.clone();
             changed.h[0] += 0.001;
-            assert!(instance_tiles(&changed, &instance, fields).is_err());
+            let err = instance_tiles(&changed, &instance, fields)
+                .expect_err("changed field must be declined");
+            assert!(err.contains("differ"), "unexpected error: {err}");
             let mut changed = graph.clone();
             changed.j[0] += 0.001;
-            assert!(instance_tiles(&changed, &instance, fields).is_err());
+            let err = instance_tiles(&changed, &instance, fields)
+                .expect_err("changed coupling must be declined");
+            assert!(err.contains("differ"), "unexpected error: {err}");
             let last = graph.edges.len() - 1;
             let changed = IsingGraph::new(
                 graph.h.to_vec(),
                 graph.j[..last].to_vec(),
                 graph.edges[..last].to_vec(),
             );
-            assert!(instance_tiles(&changed, &instance, fields).is_err());
+            let err = instance_tiles(&changed, &instance, fields)
+                .expect_err("truncated edges must be declined");
+            assert!(err.contains("fit"), "unexpected error: {err}");
         }
     }
 
@@ -611,22 +628,20 @@ mod tests {
     fn a_field_must_sit_on_a_two_tile_spin_with_one_magnitude() {
         let tiles = [[0, 1, 2, 3], [3, 4, 5, 6]];
         // Spin 3 is in both tiles.
-        assert!(check_fields(&[0, 0, 0, 500, 0, 0, 0], &tiles).is_ok());
-        assert!(check_fields(&[0; 7], &tiles).is_ok());
-        assert!(
-            check_fields(&[500, 0, 0, 0, 0, 0, 0], &tiles).is_err(),
-            "a one-tile spin"
-        );
-        assert!(
-            check_fields(&[0, 0, 0, 0, 0, 0, 0, 500], &tiles).is_err(),
-            "a spin outside the tiles"
-        );
+        check_fields(&[0, 0, 0, 500, 0, 0, 0], &tiles).expect("two-tile spin field is valid");
+        check_fields(&[0; 7], &tiles).expect("zero fields are valid");
+        let err = check_fields(&[500, 0, 0, 0, 0, 0, 0], &tiles)
+            .expect_err("a one-tile spin must be rejected");
+        assert!(err.contains("two-tile"), "unexpected error: {err}");
+        let err = check_fields(&[0, 0, 0, 0, 0, 0, 0, 500], &tiles)
+            .expect_err("a spin outside the tiles must be rejected");
+        assert!(err.contains("two-tile"), "unexpected error: {err}");
         let two = [[0, 1, 2, 3], [3, 4, 5, 6], [0, 4, 7, 8]];
-        assert!(check_fields(&[500, 0, 0, 500, 500, 0, 0, 0, 0], &two).is_ok());
-        assert!(
-            check_fields(&[500, 0, 0, 1000, 0, 0, 0, 0, 0], &two).is_err(),
-            "two magnitudes"
-        );
+        check_fields(&[500, 0, 0, 500, 500, 0, 0, 0, 0], &two)
+            .expect("uniform magnitude on two-tile spins is valid");
+        let err = check_fields(&[500, 0, 0, 1000, 0, 0, 0, 0, 0], &two)
+            .expect_err("two magnitudes must be rejected");
+        assert!(err.contains("single magnitude"), "unexpected error: {err}");
     }
 
     #[test]
@@ -637,7 +652,7 @@ mod tests {
         for bad in [vec![], vec![[0, 1, 2, n]], vec![[0, 1, 1, 2]]] {
             assert!(matches!(
                 tile_reads(&graph, &params(1, 0), None, &bad, CHARGE_POLICY, None),
-                Err(Failure::Rejected(SampleError::Declined(_)))
+                Err(StreamKernelError::Reject(SampleError::Declined(_)))
             ));
         }
         // A state of the wrong length.
@@ -652,7 +667,7 @@ mod tests {
                 CHARGE_POLICY,
                 None
             ),
-            Err(Failure::Rejected(SampleError::Declined(_)))
+            Err(StreamKernelError::Reject(SampleError::Declined(_)))
         ));
     }
 
@@ -667,5 +682,57 @@ mod tests {
         let sampler = TileWormSampler::new();
         let reads = sampler.sample(&graph, &params(3, 5)).unwrap();
         assert_eq!(reads.len(), 3, "one descended read per random state");
+    }
+
+    mod prop {
+        use super::parse_tiles;
+        use proptest::prelude::*;
+        use proptest::test_runner::FileFailurePersistence;
+
+        fn encode_tiles(tiles: &[[u32; 4]]) -> Vec<u8> {
+            let mut bytes = u32::try_from(tiles.len()).unwrap().to_le_bytes().to_vec();
+            for tile in tiles {
+                for corner in tile {
+                    bytes.extend(corner.to_le_bytes());
+                }
+            }
+            bytes
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn parse_tiles_never_panics_on_arbitrary_bytes(
+                payload in proptest::collection::vec(any::<u8>(), 0..128),
+                n in 0_usize..64,
+            ) {
+                let _ = parse_tiles(&payload, n);
+            }
+
+            #[test]
+            fn parse_tiles_round_trips_valid_sorted_tiles(
+                raw in proptest::collection::vec(
+                    (0_u32..16, 0_u32..16, 0_u32..16, 0_u32..16),
+                    0..16,
+                )
+            ) {
+                let mut tiles: Vec<[u32; 4]> = raw
+                    .into_iter()
+                    .filter_map(|(a, b, c, d)| {
+                        let mut t = [a, b, c, d];
+                        t.sort_unstable();
+                        t.windows(2).all(|w| w[0] < w[1]).then_some(t)
+                    })
+                    .collect();
+                tiles.sort_unstable();
+                tiles.dedup();
+                let payload = encode_tiles(&tiles);
+                prop_assert_eq!(parse_tiles(&payload, 16), Some(tiles));
+            }
+        }
     }
 }

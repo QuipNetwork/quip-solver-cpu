@@ -253,7 +253,9 @@ fn a_cancelled_token_stops_the_descent_before_a_sweep() {
         greedy.descend(&mut s, Some((&token, Some(3)))).unwrap_err(),
         DescentError::Cancelled
     );
-    assert!(greedy.descend(&mut s, Some((&token, Some(4)))).is_ok());
+    let _ = greedy
+        .descend(&mut s, Some((&token, Some(4))))
+        .expect("watermark past cancel threshold runs");
 }
 
 /// One research model with its archived reads and the saved descents.

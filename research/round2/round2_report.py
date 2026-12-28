@@ -37,19 +37,18 @@ import json
 import math
 import re
 import sys
+from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any
 
 import numpy as np
-
-from quip_solver_dwave import regime_io, regimes
-
 import round2_metrics as metrics
 import round2_runner as runner
+from quip_solver_dwave import regime_io, regimes
 
-DEFAULT_KERNELS: Tuple[str, ...] = ("cpu-sa", "cpu-msa-f64", "cpu-msa-unit", "cpu-msa")
-FULL_DEPTHS: Tuple[int, ...] = (512, 2048, 8192, 32768, 131072)
-PILOT_DEPTHS: Tuple[int, ...] = (512, 2048)
+DEFAULT_KERNELS: tuple[str, ...] = ("cpu-sa", "cpu-msa-f64", "cpu-msa-unit", "cpu-msa")
+FULL_DEPTHS: tuple[int, ...] = (512, 2048, 8192, 32768, 131072)
+PILOT_DEPTHS: tuple[int, ...] = (512, 2048)
 
 
 def expected_per_arm_for(run: str) -> int:
@@ -69,7 +68,7 @@ _ATTEMPT_RE = re.compile(r"^(?P<base>.+)__attempt(?P<attempt>\d+)\.json$")
 # ------------------------------------------------------------------- loading
 
 
-def load_cpu_records(run_dir: Path, cell: str) -> List[Dict[str, Any]]:
+def load_cpu_records(run_dir: Path, cell: str) -> list[dict[str, Any]]:
     """Every job's record for one cell of a CPU run directory: the latest
     ``exit_ok`` attempt for quality, with timing fields from the successful
     attempt with the smallest finite ``wall_s`` substituted in when that differs.
@@ -91,7 +90,7 @@ def load_cpu_records(run_dir: Path, cell: str) -> List[Dict[str, Any]]:
     cell_dir = Path(run_dir) / cell
     if not cell_dir.exists():
         return []
-    attempts_by_base: Dict[str, Dict[int, Tuple[Dict[str, Any], Path]]] = {}
+    attempts_by_base: dict[str, dict[int, tuple[dict[str, Any], Path]]] = {}
     for path in cell_dir.glob("*__attempt*.json"):
         match = _ATTEMPT_RE.match(path.name)
         if match is None:
@@ -100,7 +99,7 @@ def load_cpu_records(run_dir: Path, cell: str) -> List[Dict[str, Any]]:
         attempt = int(match.group("attempt"))
         attempts_by_base.setdefault(base, {})[attempt] = (json.loads(path.read_text(encoding="utf-8")), path)
 
-    records: List[Dict[str, Any]] = []
+    records: list[dict[str, Any]] = []
     for by_attempt in attempts_by_base.values():
         ok_attempts = {n: pair for n, pair in by_attempt.items() if pair[0].get("exit_ok")}
         if not ok_attempts:
@@ -126,16 +125,16 @@ def load_cpu_records(run_dir: Path, cell: str) -> List[Dict[str, Any]]:
     return records
 
 
-def derive_cpu_msa_records(records: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def derive_cpu_msa_records(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     """Build the report's routed ``cpu-msa`` arm from measured unit and f64 rows."""
-    by_job: Dict[Tuple[Any, Any], Dict[str, Dict[str, Any]]] = {}
+    by_job: dict[tuple[Any, Any], dict[str, dict[str, Any]]] = {}
     for record in records:
         kernel = record.get("requested_kernel")
         if kernel in ("cpu-msa-unit", "cpu-msa-f64") and record.get("model_hash"):
             key = (record.get("model_hash"), record.get("sweeps"))
             by_job.setdefault(key, {})[kernel] = record
 
-    routed: List[Dict[str, Any]] = []
+    routed: list[dict[str, Any]] = []
     for sources in by_job.values():
         unit = sources.get("cpu-msa-unit")
         if unit is not None and unit.get("exit_ok") and not unit.get("unsupported"):
@@ -151,7 +150,7 @@ def derive_cpu_msa_records(records: Sequence[Dict[str, Any]]) -> List[Dict[str, 
     return routed
 
 
-def load_seeded_sweep_records(seeded_root: Path, cell: str) -> List[Dict[str, Any]]:
+def load_seeded_sweep_records(seeded_root: Path, cell: str) -> list[dict[str, Any]]:
     """Every seeded/cold weighted-MSA record for one cell (Task 8 brief, step 9)."""
     cell_dir = Path(seeded_root) / cell
     if not cell_dir.exists():
@@ -164,18 +163,18 @@ def load_seeded_sweep_records(seeded_root: Path, cell: str) -> List[Dict[str, An
     return records
 
 
-def load_capture_proposal(path: Path) -> Dict[str, Any]:
+def load_capture_proposal(path: Path) -> dict[str, Any]:
     """The physical-range capture proposal, whatever its approval status."""
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
-def load_physical_capture_manifest(path: Path) -> Dict[str, Any]:
+def load_physical_capture_manifest(path: Path) -> dict[str, Any]:
     """The physical-range capture manifest: the job list a real capture is checked
     against (review, C1)."""
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
-def load_qpu_captures(qpu_root: Path, manifest: Dict[str, Any]) -> List[Dict[str, Any]]:
+def load_qpu_captures(qpu_root: Path, manifest: dict[str, Any]) -> list[dict[str, Any]]:
     """Every real QPU physical-pilot capture under ``qpu_root``, verified against
     ``manifest`` (review, Critical item C1).
 
@@ -188,7 +187,7 @@ def load_qpu_captures(qpu_root: Path, manifest: Dict[str, Any]) -> List[Dict[str
     instruction, never by nonce or file position.
     """
     jobs_by_key = {job["capture_key"]: job for job in manifest.get("jobs", [])}
-    captures: List[Dict[str, Any]] = []
+    captures: list[dict[str, Any]] = []
     for path in sorted(Path(qpu_root).glob("*/scale-*/qpu-*/*.npz")):
         with np.load(path) as data:
             if bool(data["mock"]):
@@ -218,11 +217,11 @@ def load_qpu_captures(qpu_root: Path, manifest: Dict[str, Any]) -> List[Dict[str
     return captures
 
 
-def group_captures_by_arm(captures: Sequence[Dict[str, Any]]) -> Dict[Tuple[str, float, int], List[Dict[str, Any]]]:
+def group_captures_by_arm(captures: Sequence[dict[str, Any]]) -> dict[tuple[str, float, int], list[dict[str, Any]]]:
     """Captures grouped by ``(cell, requested_scale, anneal_us)`` -- one physical
     QPU arm (review, C1: "pair each capture with CPU records by model_hash,
     per physical scale, anneal time and CPU depth")."""
-    grouped: Dict[Tuple[str, float, int], List[Dict[str, Any]]] = {}
+    grouped: dict[tuple[str, float, int], list[dict[str, Any]]] = {}
     for capture in captures:
         key = (capture["cell"], capture["requested_scale"], capture["anneal_us"])
         grouped.setdefault(key, []).append(capture)
@@ -230,15 +229,15 @@ def group_captures_by_arm(captures: Sequence[Dict[str, Any]]) -> Dict[Tuple[str,
 
 
 def pair_qpu_cpu_by_model(
-    captures: Sequence[Dict[str, Any]], cpu_records: Sequence[Dict[str, Any]],
-) -> List[Tuple[str, float, float]]:
+    captures: Sequence[dict[str, Any]], cpu_records: Sequence[dict[str, Any]],
+) -> list[tuple[str, float, float]]:
     """``(model_hash, qpu_best, cpu_best)`` for every model with both a real QPU
     capture and a completed, finite CPU record (review, C1: pair by
     ``model_hash``, never by nonce or position). A failed, unsupported, or
     nonfinite CPU record excludes that model from the comparable set, the
     same rule :func:`round2_metrics.summarize_arm` applies elsewhere.
     """
-    cpu_best: Dict[str, float] = {}
+    cpu_best: dict[str, float] = {}
     for record in cpu_records:
         if not record.get("exit_ok") or record.get("unsupported"):
             continue
@@ -246,7 +245,7 @@ def pair_qpu_cpu_by_model(
         model_hash = record.get("model_hash")
         if best is not None and model_hash:
             cpu_best[model_hash] = best
-    pairs: List[Tuple[str, float, float]] = []
+    pairs: list[tuple[str, float, float]] = []
     for capture in captures:
         model_hash = capture["model_hash"]
         if model_hash in cpu_best:
@@ -255,22 +254,22 @@ def pair_qpu_cpu_by_model(
 
 
 def matched_runtime_comparison(
-    captures: Sequence[Dict[str, Any]], cpu_records: Sequence[Dict[str, Any]],
+    captures: Sequence[dict[str, Any]], cpu_records: Sequence[dict[str, Any]],
     kernels: Sequence[str] = DEFAULT_KERNELS,
-) -> Dict[Tuple[str, float, int, str], Dict[str, Any]]:
+) -> dict[tuple[str, float, int, str], dict[str, Any]]:
     """Compare each captured model with each kernel at equal access time and energy.
 
     CPU records are paired by model hash across every available depth. The
     result is keyed by ``(cell, scale, anneal_us, kernel)`` for table rendering
     and direct testing without file access.
     """
-    results: Dict[Tuple[str, float, int, str], Dict[str, Any]] = {}
+    results: dict[tuple[str, float, int, str], dict[str, Any]] = {}
     for arm, arm_captures in group_captures_by_arm(captures).items():
         cell, scale, anneal = arm
         captures_by_model = {capture["model_hash"]: capture for capture in arm_captures}
         for kernel in kernels:
-            cpu_by_model: Dict[str, List[Tuple[int, float, float]]] = {}
-            routes_by_model: Dict[str, set[str]] = {}
+            cpu_by_model: dict[str, list[tuple[int, float, float]]] = {}
+            routes_by_model: dict[str, set[str]] = {}
             for record in cpu_records:
                 if record.get("cell") != cell or record.get("requested_kernel") != kernel:
                     continue
@@ -291,12 +290,12 @@ def matched_runtime_comparison(
                         routes_by_model.setdefault(model_hash, set()).add(route)
 
             matched_models = sorted(set(captures_by_model) & set(cpu_by_model))
-            strict_outcomes: List[str] = []
-            numeric_outcomes: List[str] = []
-            material_outcomes: List[str] = []
+            strict_outcomes: list[str] = []
+            numeric_outcomes: list[str] = []
+            material_outcomes: list[str] = []
             over_budget = 0
-            time_to_energy: List[float] = []
-            time_ratios: List[float] = []
+            time_to_energy: list[float] = []
+            time_ratios: list[float] = []
             routed_kernels: set[str] = set()
             for model_hash in matched_models:
                 capture = captures_by_model[model_hash]
@@ -355,7 +354,7 @@ def matched_runtime_comparison(
     return results
 
 
-def reconcile_spend(qpu_root: Path, captures: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+def reconcile_spend(qpu_root: Path, captures: Sequence[dict[str, Any]]) -> dict[str, Any]:
     """Submits, charges, open jobs, and the charged total against the sum of
     every capture's own ``access_us`` (review, C1: "reconcile spend from
     spend.jsonl ... and the total compared with the sum of access_us").
@@ -399,7 +398,7 @@ def fmt(value: Any, digits: int = 3) -> str:
 # -------------------------------------------------------------------- tables
 
 
-def model_identity_table(records_by_cell: Dict[str, List[Dict[str, Any]]]) -> List[str]:
+def model_identity_table(records_by_cell: dict[str, list[dict[str, Any]]]) -> list[str]:
     lines = [
         "## Model identity", "",
         "| Cell | Distinct models observed | Distinct model hashes |",
@@ -412,7 +411,7 @@ def model_identity_table(records_by_cell: Dict[str, List[Dict[str, Any]]]) -> Li
     return lines
 
 
-def solver_settings_table(records_by_cell: Dict[str, List[Dict[str, Any]]]) -> List[str]:
+def solver_settings_table(records_by_cell: dict[str, list[dict[str, Any]]]) -> list[str]:
     lines = [
         "## Solver settings", "",
         "| Cell | Kernels observed | Sweep depths observed | Reads |",
@@ -432,7 +431,7 @@ def solver_settings_table(records_by_cell: Dict[str, List[Dict[str, Any]]]) -> L
     return lines
 
 
-def _timing_cell(summary: Dict[str, Any], label: str) -> str:
+def _timing_cell(summary: dict[str, Any], label: str) -> str:
     """``"median (n)"`` for one timing label, or ``"n/a (0)"`` with none observed
     (review, Important item 1: every timing label prints its own count, so a
     zero-sample label can never be mistaken for a real zero-second median).
@@ -443,7 +442,7 @@ def _timing_cell(summary: Dict[str, Any], label: str) -> str:
     return f"{fmt(info['median_wall_s'])} ({info['n']})"
 
 
-def timing_subset_note(records: Sequence[Dict[str, Any]]) -> str:
+def timing_subset_note(records: Sequence[dict[str, Any]]) -> str:
     """How the loaded timing-subset records ran: serially or with parallel workers.
 
     The counts come from the records themselves, so the note cannot describe a
@@ -469,11 +468,11 @@ def timing_subset_note(records: Sequence[Dict[str, Any]]) -> str:
 
 
 def depth_quality_time_table(
-    records_by_cell: Dict[str, List[Dict[str, Any]]],
-    *, kernels: Sequence[str], depths: Sequence[int], expected_per_arm: Optional[int] = None,
-    timing_records_by_cell: Optional[Dict[str, List[Dict[str, Any]]]] = None,
-    timing_source: Optional[str] = None,
-) -> List[str]:
+    records_by_cell: dict[str, list[dict[str, Any]]],
+    *, kernels: Sequence[str], depths: Sequence[int], expected_per_arm: int | None = None,
+    timing_records_by_cell: dict[str, list[dict[str, Any]]] | None = None,
+    timing_source: str | None = None,
+) -> list[str]:
     timing_label = timing_source or "quality run"
     quality_source_note = (
         "Best energy remains from campaign records. "
@@ -547,10 +546,10 @@ def depth_quality_time_table(
     return lines
 
 
-def lane_diversity_table(records_by_cell: Dict[str, List[Dict[str, Any]]]) -> List[str]:
+def lane_diversity_table(records_by_cell: dict[str, list[dict[str, Any]]]) -> list[str]:
     """Summarize saved-read diversity per arm, keeping each record's pairs within
     its own model and separating the seeded-sweep-v2 lane groups."""
-    grouped: Dict[Tuple[str, str, int, str, str], List[Dict[str, Any]]] = {}
+    grouped: dict[tuple[str, str, int, str, str], list[dict[str, Any]]] = {}
     for cell, records in records_by_cell.items():
         for record in records:
             if not record.get("exit_ok") or record.get("unsupported"):
@@ -604,9 +603,9 @@ def lane_diversity_table(records_by_cell: Dict[str, List[Dict[str, Any]]]) -> Li
 
 
 def cpu_kernel_gap_table(
-    records_by_cell: Dict[str, List[Dict[str, Any]]],
+    records_by_cell: dict[str, list[dict[str, Any]]],
     *, kernels: Sequence[str], depths: Sequence[int], base_kernel: str = "cpu-sa",
-) -> List[str]:
+) -> list[str]:
     """One paired, per-model gap between each kernel and ``base_kernel`` (review,
     M2): "Median best energy" in the depth table above compares medians over
     whatever model set each arm happened to complete, which silently drifts
@@ -628,8 +627,8 @@ def cpu_kernel_gap_table(
             if kernel == base_kernel:
                 continue
             for sweeps in depths:
-                base_best: Dict[str, float] = {}
-                other_best: Dict[str, float] = {}
+                base_best: dict[str, float] = {}
+                other_best: dict[str, float] = {}
                 for record in records:
                     if record.get("sweeps") != sweeps or not record.get("exit_ok") or record.get("unsupported"):
                         continue
@@ -661,18 +660,18 @@ def cpu_kernel_gap_table(
 
 
 def _cell_arms(
-    cell: str, captures_by_arm: Dict[Tuple[str, float, int], List[Dict[str, Any]]],
-) -> List[Tuple[str, float, int]]:
+    cell: str, captures_by_arm: dict[tuple[str, float, int], list[dict[str, Any]]],
+) -> list[tuple[str, float, int]]:
     return sorted((key for key in captures_by_arm if key[0] == cell), key=lambda key: (key[1], key[2]))
 
 
 def qpu_outcome_table(
     cells: Sequence[str],
-    captures_by_arm: Dict[Tuple[str, float, int], List[Dict[str, Any]]],
-    records_by_cell: Dict[str, List[Dict[str, Any]]],
+    captures_by_arm: dict[tuple[str, float, int], list[dict[str, Any]]],
+    records_by_cell: dict[str, list[dict[str, Any]]],
     kernels: Sequence[str], depths: Sequence[int],
-    *, cpu_source_note: Optional[str] = None,
-) -> List[str]:
+    *, cpu_source_note: str | None = None,
+) -> list[str]:
     lines = [
         "## Quantum processing unit wins, ties, and losses", "",
         "Every row pairs one physical-scale QPU arm (cell, scale, anneal time) against one CPU arm (kernel, "
@@ -716,11 +715,11 @@ def qpu_outcome_table(
 
 def paired_gaps_table(
     cells: Sequence[str],
-    captures_by_arm: Dict[Tuple[str, float, int], List[Dict[str, Any]]],
-    records_by_cell: Dict[str, List[Dict[str, Any]]],
+    captures_by_arm: dict[tuple[str, float, int], list[dict[str, Any]]],
+    records_by_cell: dict[str, list[dict[str, Any]]],
     kernels: Sequence[str], depths: Sequence[int],
-    *, cpu_source_note: Optional[str] = None,
-) -> List[str]:
+    *, cpu_source_note: str | None = None,
+) -> list[str]:
     lines = [
         "## Paired gaps", "",
         "Bootstrap paired-gap intervals (`round2_metrics.bootstrap_paired_gap`: 10,000 resamples, the fixed "
@@ -763,7 +762,7 @@ def paired_gaps_table(
     return lines
 
 
-def _finite_float(value: Any) -> Optional[float]:
+def _finite_float(value: Any) -> float | None:
     """``value`` as a finite float, or ``None`` when it is not one -- a narrowing
     helper so a caller can branch on ``is None`` and have the non-None case
     typed as ``float``, not ``Any | None``.
@@ -773,12 +772,12 @@ def _finite_float(value: Any) -> Optional[float]:
     return None
 
 
-def _outcome_triple(tally: Dict[str, int]) -> str:
+def _outcome_triple(tally: dict[str, int]) -> str:
     return f"{tally['qpu']}/{tally['cpu']}/{tally['tie']}"
 
 
 def _kernel_label(
-    kernel: str, pairs: Sequence[Tuple[str, float, float]], cpu_records: Sequence[Dict[str, Any]],
+    kernel: str, pairs: Sequence[tuple[str, float, float]], cpu_records: Sequence[dict[str, Any]],
 ) -> str:
     if kernel != "cpu-msa":
         return kernel
@@ -787,7 +786,7 @@ def _kernel_label(
     return f"cpu-msa ({_route_label(routed)})"
 
 
-def _routed_kernels(cpu_records: Sequence[Dict[str, Any]], model_hashes: Iterable[Any]) -> set[str]:
+def _routed_kernels(cpu_records: Sequence[dict[str, Any]], model_hashes: Iterable[Any]) -> set[str]:
     hashes = set(model_hashes)
     routed: set[str] = set()
     for record in cpu_records:
@@ -805,14 +804,13 @@ def _route_label(routed: Iterable[str]) -> str:
         return "unit"
     if routed_kernels == {"cpu-msa-f64"}:
         return "f64"
-    else:
-        return "unknown"
+    return "unknown"
 
 
 def matched_runtime_table(
-    captures: Sequence[Dict[str, Any]], cpu_records: Sequence[Dict[str, Any]], kernels: Sequence[str],
-    *, source_description: Optional[str] = None,
-) -> List[str]:
+    captures: Sequence[dict[str, Any]], cpu_records: Sequence[dict[str, Any]], kernels: Sequence[str],
+    *, source_description: str | None = None,
+) -> list[str]:
     results = matched_runtime_comparison(captures, cpu_records, kernels)
     lead = source_description or (
         "QPU time is charged access time for 64 reads, with end-to-end time also shown. CPU time is sampling "
@@ -850,7 +848,7 @@ def matched_runtime_table(
     return lines
 
 
-def seed_lane_table(records_by_cell: Dict[str, List[Dict[str, Any]]]) -> List[str]:
+def seed_lane_table(records_by_cell: dict[str, list[dict[str, Any]]]) -> list[str]:
     lines = [
         "## Seed lanes", "",
         "Seed lanes from qpu/cpu-lite against cold lanes, both on cpu-msa-f64 at the same sweep depth (Task 8 "
@@ -863,11 +861,11 @@ def seed_lane_table(records_by_cell: Dict[str, List[Dict[str, Any]]]) -> List[st
         "| -- | -- | -- | -- | -- | -- | -- |",
     ]
     for cell, records in records_by_cell.items():
-        by_source: Dict[str, List[Dict[str, Any]]] = {}
+        by_source: dict[str, list[dict[str, Any]]] = {}
         for record in records:
             by_source.setdefault(record["seed_source"], []).append(record)
         for source, rows in sorted(by_source.items()):
-            compared: List[Dict[str, str]] = []
+            compared: list[dict[str, str]] = []
             excluded = 0
             for row in rows:
                 seeded = _finite_float(row.get("best_seeded_energy"))
@@ -898,9 +896,9 @@ def _capitalize_sentences(text: str, separator: str = "; ") -> str:
 
 
 def physical_scale_table(
-    capture_proposal: Optional[Dict[str, Any]], cells: Sequence[str],
-    captured_regimes: Optional[Iterable[str]] = None,
-) -> List[str]:
+    capture_proposal: dict[str, Any] | None, cells: Sequence[str],
+    captured_regimes: Iterable[str] | None = None,
+) -> list[str]:
     """The physical-scale pilot's plan, and its status, for every cell.
 
     ``captured_regimes`` names cells with real capture output on disk (none,
@@ -926,7 +924,7 @@ def physical_scale_table(
         "| Cell | Anneal times planned (\u00b5s) | Captures planned | Reads per capture | Status |",
         "| -- | -- | -- | -- | -- |",
     ]
-    arms_by_cell: Dict[str, List[Dict[str, Any]]] = {}
+    arms_by_cell: dict[str, list[dict[str, Any]]] = {}
     for arm in (capture_proposal or {}).get("arms", []):
         arms_by_cell.setdefault(arm["regime"], []).append(arm)
     for cell in cells:
@@ -948,10 +946,10 @@ def physical_scale_table(
 
 
 def next_test_section(
-    cells: Sequence[str], records_by_cell: Dict[str, List[Dict[str, Any]]],
-    capture_proposal: Optional[Dict[str, Any]], run: str,
-    captured_regimes: Optional[Iterable[str]] = None,
-) -> List[str]:
+    cells: Sequence[str], records_by_cell: dict[str, list[dict[str, Any]]],
+    capture_proposal: dict[str, Any] | None, run: str,
+    captured_regimes: Iterable[str] | None = None,
+) -> list[str]:
     """Task brief, step 10: for each regime, what the measurements establish, what
     stays unresolved, and the next control to run. A table, not prose paragraphs,
     because the same three questions repeat for every regime and a table states
@@ -969,7 +967,7 @@ def next_test_section(
         "| Regime | Established | Unresolved | Next control |",
         "| -- | -- | -- | -- |",
     ]
-    arms_by_cell: Dict[str, List[Dict[str, Any]]] = {}
+    arms_by_cell: dict[str, list[dict[str, Any]]] = {}
     for arm in (capture_proposal or {}).get("arms", []):
         arms_by_cell.setdefault(arm["regime"], []).append(arm)
     for cell in cells:
@@ -1065,13 +1063,13 @@ def _text_width_estimate(text: str, font_size: int = 12) -> float:
     return len(text) * font_size * 0.6
 
 
-def _wrap_lines(text: str, max_chars: int) -> List[str]:
+def _wrap_lines(text: str, max_chars: int) -> list[str]:
     """Word-wrap ``text`` to at most ``max_chars`` per line (task brief, step 9:
     "the caption wraps inside the canvas" -- a review-found defect where one
     long caption line ran past the canvas's right edge).
     """
     words = text.split()
-    lines: List[str] = []
+    lines: list[str] = []
     current = ""
     for word in words:
         candidate = f"{current} {word}".strip()
@@ -1085,7 +1083,7 @@ def _wrap_lines(text: str, max_chars: int) -> List[str]:
     return lines
 
 
-def _pad_range(low: float, high: float, fraction: float = 0.12) -> Tuple[float, float]:
+def _pad_range(low: float, high: float, fraction: float = 0.12) -> tuple[float, float]:
     """Expand ``[low, high]`` by ``fraction`` on each side so an extreme point
     never sits exactly on an axis line, including the zero-span case of a
     single distinct value (task brief, step 9: "points sit clear of the axis
@@ -1097,7 +1095,7 @@ def _pad_range(low: float, high: float, fraction: float = 0.12) -> Tuple[float, 
     return low - pad, high + pad
 
 
-def _axis_ticks(low: float, high: float, count: int = 5) -> List[float]:
+def _axis_ticks(low: float, high: float, count: int = 5) -> list[float]:
     """Nice tick positions that cover the range, using steps of 1, 2, 2.5, or 5
     times a power of ten. The values use axis coordinates, so log axes round in
     log space before converting labels back to the data scale.
@@ -1117,7 +1115,7 @@ def _axis_ticks(low: float, high: float, count: int = 5) -> List[float]:
     )
     start = math.floor(low / step + 1e-12) * step
     end = math.ceil(high / step - 1e-12) * step
-    intervals = int(round((end - start) / step))
+    intervals = round((end - start) / step)
     ticks = [start + i * step for i in range(intervals + 1)]
     return [0.0 if math.isclose(tick, 0.0, abs_tol=step * 1e-12) else tick for tick in ticks]
 
@@ -1131,7 +1129,7 @@ def _tick_text(value: float) -> str:
     return f"{value:.6g}"
 
 
-def _chart_header(title: str, subtitle: str, width: int, left_margin: int = 10) -> Tuple[str, int]:
+def _chart_header(title: str, subtitle: str, width: int, left_margin: int = 10) -> tuple[str, int]:
     """The title and word-wrapped subtitle of a bar chart, plus the y coordinate
     the chart's own content should start at.
 
@@ -1152,8 +1150,8 @@ def _chart_header(title: str, subtitle: str, width: int, left_margin: int = 10) 
 
 
 def quality_time_figure(
-    cell: str, records: Sequence[Dict[str, Any]], kernels: Sequence[str], depths: Sequence[int],
-    *, timing_records: Optional[Sequence[Dict[str, Any]]] = None, timing_source: Optional[str] = None,
+    cell: str, records: Sequence[dict[str, Any]], kernels: Sequence[str], depths: Sequence[int],
+    *, timing_records: Sequence[dict[str, Any]] | None = None, timing_source: str | None = None,
 ) -> str:
     """One quality/time panel per regime: fastest-run median sampling time (x,
     log-scaled) against median best energy (y) for every (kernel, depth) arm.
@@ -1172,8 +1170,8 @@ def quality_time_figure(
     margin = 90
     max_chars = max(20, int((width - 2 * margin) / (12 * 0.6)))
 
-    points: List[Tuple[str, int, float, float, float, int, int]] = []
-    incomplete: List[str] = []
+    points: list[tuple[str, int, float, float, float, int, int]] = []
+    incomplete: list[str] = []
     for kernel in kernels:
         for sweeps in depths:
             arm = [r for r in records if r.get("requested_kernel") == kernel and r.get("sweeps") == sweeps]
@@ -1220,7 +1218,7 @@ def quality_time_figure(
         f"contributes its fastest successful run. {timing_host_note}"
         "End-to-end wall time remains separate in the table and point details."
     )
-    body_parts: List[str] = [f'<text x="{margin}" y="24" font-size="16" font-weight="bold">{cell}: quality vs. time (CPU)</text>']
+    body_parts: list[str] = [f'<text x="{margin}" y="24" font-size="16" font-weight="bold">{cell}: quality vs. time (CPU)</text>']
     y_cursor = 42
     for line in _wrap_lines(caption, max_chars):
         body_parts.append(f'<text x="{margin}" y="{y_cursor}" font-size="12">{line}</text>')
@@ -1308,7 +1306,7 @@ def quality_time_figure(
     return _svg_document(width, height, "".join(body_parts))
 
 
-def _bar_chart(title: str, subtitle: str, bars: Sequence[Tuple[str, float]], value_label: str) -> str:
+def _bar_chart(title: str, subtitle: str, bars: Sequence[tuple[str, float]], value_label: str) -> str:
     bar_area = 260
     if not bars:
         width = 640
@@ -1329,7 +1327,7 @@ def _bar_chart(title: str, subtitle: str, bars: Sequence[Tuple[str, float]], val
     height = top + 34 * len(bars) + 20
     max_value = max(abs(value) for _, value in bars) or 1.0
     body_parts = []
-    for i, ((label, value), value_text) in enumerate(zip(bars, value_texts)):
+    for i, ((label, value), value_text) in enumerate(zip(bars, value_texts, strict=True)):
         y = top + i * 34
         bar_width = abs(value) / max_value * bar_area
         body_parts.append(f'<text x="10" y="{y + 15}" font-size="12">{label}</text>')
@@ -1339,7 +1337,7 @@ def _bar_chart(title: str, subtitle: str, bars: Sequence[Tuple[str, float]], val
 
 
 def physical_scale_figure(
-    capture_proposal: Optional[Dict[str, Any]], captured_regimes: Optional[Iterable[str]] = None,
+    capture_proposal: dict[str, Any] | None, captured_regimes: Iterable[str] | None = None,
 ) -> str:
     """The physical-scale PLAN panel for diamond and clique (task brief, step 7):
     the planned capture counts. See :func:`physical_scale_effect_figure` for
@@ -1370,7 +1368,7 @@ def physical_scale_figure(
     return _bar_chart("Physical-scale pilot plan (diamond, clique)", subtitle, bars, "captures planned")
 
 
-def physical_scale_effect_figure(cell: str, captures: Sequence[Dict[str, Any]]) -> str:
+def physical_scale_effect_figure(cell: str, captures: Sequence[dict[str, Any]]) -> str:
     """The physical-scale EFFECT panel (task brief, step 7; review, C1): each
     captured model's own best energy at each requested scale, colored by
     anneal time. Per-model points, exactly the 12-model pilot's own data --
@@ -1457,12 +1455,12 @@ def physical_scale_effect_figure(cell: str, captures: Sequence[Dict[str, Any]]) 
 
 
 def write_figures(
-    out_dir: Path, records_by_cell: Dict[str, List[Dict[str, Any]]], kernels: Sequence[str], depths: Sequence[int],
-    capture_proposal: Optional[Dict[str, Any]],
-    captures_by_arm: Optional[Dict[Tuple[str, float, int], List[Dict[str, Any]]]] = None,
-    timing_records_by_cell: Optional[Dict[str, List[Dict[str, Any]]]] = None,
-    timing_source: Optional[str] = None,
-) -> List[Path]:
+    out_dir: Path, records_by_cell: dict[str, list[dict[str, Any]]], kernels: Sequence[str], depths: Sequence[int],
+    capture_proposal: dict[str, Any] | None,
+    captures_by_arm: dict[tuple[str, float, int], list[dict[str, Any]]] | None = None,
+    timing_records_by_cell: dict[str, list[dict[str, Any]]] | None = None,
+    timing_source: str | None = None,
+) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     paths = []
     for cell, records in records_by_cell.items():
@@ -1482,7 +1480,7 @@ def write_figures(
     # One physical-scale EFFECT panel per cell that has a real capture (review,
     # C1): the planned-count panel above states what was proposed; this one
     # shows what was actually measured, per model, never averaged into a verdict.
-    captures_by_cell: Dict[str, List[Dict[str, Any]]] = {}
+    captures_by_cell: dict[str, list[dict[str, Any]]] = {}
     for (cell, _scale, _anneal), captures in (captures_by_arm or {}).items():
         captures_by_cell.setdefault(cell, []).extend(captures)
     for cell, captures in captures_by_cell.items():
@@ -1537,7 +1535,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if (args.qpu_root is not None) != (args.physical_capture_manifest is not None):
@@ -1547,7 +1545,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     depths = args.depths or (list(PILOT_DEPTHS) if args.run == "pilot" else list(FULL_DEPTHS))
 
     records_by_cell = {cell: load_cpu_records(run_dir, cell) for cell in args.cells}
-    for cell, records in records_by_cell.items():
+    for records in records_by_cell.values():
         records.extend(derive_cpu_msa_records(records))
     timing_source = "timing-subset" if args.run == "campaign" else None
     timing_records_by_cell = (
@@ -1560,7 +1558,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if timing_source else None
     )
     if timing_records_by_cell is not None:
-        for cell, records in timing_records_by_cell.items():
+        for records in timing_records_by_cell.values():
             records.extend(derive_cpu_msa_records(records))
     seeded_by_cell = (
         {cell: load_seeded_sweep_records(Path(args.seeded_root), cell) for cell in args.cells}
@@ -1576,7 +1574,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         }
         if args.captured_root else {}
     )
-    for cell, records in captured_records_by_cell.items():
+    for records in captured_records_by_cell.values():
         records.extend(derive_cpu_msa_records(records))
     has_captured_neal_records = any(
         record.get("requested_kernel") == runner.NEAL_KERNEL
@@ -1605,9 +1603,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if captured_records_by_cell and runner.NEAL_KERNEL not in matched_kernels:
         matched_kernels.append(runner.NEAL_KERNEL)
 
-    captures: List[Dict[str, Any]] = []
-    captures_by_arm: Dict[Tuple[str, float, int], List[Dict[str, Any]]] = {}
-    spend_summary: Optional[Dict[str, Any]] = None
+    captures: list[dict[str, Any]] = []
+    captures_by_arm: dict[tuple[str, float, int], list[dict[str, Any]]] = {}
+    spend_summary: dict[str, Any] | None = None
     if args.qpu_root and args.physical_capture_manifest:
         manifest = load_physical_capture_manifest(Path(args.physical_capture_manifest))
         captures = load_qpu_captures(Path(args.qpu_root), manifest)
@@ -1633,25 +1631,34 @@ def main(argv: Optional[List[str]] = None) -> int:
         f"`{cpu_root}`. {qpu_status} This draft states no regime verdict.",
         "",
     ]
-    lines += model_identity_table(records_by_cell) + [""]
-    lines += solver_settings_table(records_by_cell) + [""]
-    lines += depth_quality_time_table(
-        records_by_cell, kernels=args.kernels, depths=depths, expected_per_arm=expected_per_arm,
-        timing_records_by_cell=timing_records_by_cell, timing_source=timing_source,
-    ) + [""]
+    lines.extend([*model_identity_table(records_by_cell), ""])
+    lines.extend([*solver_settings_table(records_by_cell), ""])
+    lines.extend([
+        *depth_quality_time_table(
+            records_by_cell, kernels=args.kernels, depths=depths, expected_per_arm=expected_per_arm,
+            timing_records_by_cell=timing_records_by_cell, timing_source=timing_source,
+        ),
+        "",
+    ])
     diversity_records_by_cell = {
         cell: records + seeded_by_cell.get(cell, []) for cell, records in records_by_cell.items()
     }
-    lines += lane_diversity_table(diversity_records_by_cell) + [""]
-    lines += cpu_kernel_gap_table(records_by_cell, kernels=args.kernels, depths=depths) + [""]
-    lines += qpu_outcome_table(
-        args.cells, captures_by_arm, qpu_records_by_cell, qpu_kernels, depths,
-        cpu_source_note=qpu_cpu_source_note,
-    ) + [""]
-    lines += paired_gaps_table(
-        args.cells, captures_by_arm, qpu_records_by_cell, qpu_kernels, depths,
-        cpu_source_note=qpu_cpu_source_note,
-    ) + [""]
+    lines.extend([*lane_diversity_table(diversity_records_by_cell), ""])
+    lines.extend([*cpu_kernel_gap_table(records_by_cell, kernels=args.kernels, depths=depths), ""])
+    lines.extend([
+        *qpu_outcome_table(
+            args.cells, captures_by_arm, qpu_records_by_cell, qpu_kernels, depths,
+            cpu_source_note=qpu_cpu_source_note,
+        ),
+        "",
+    ])
+    lines.extend([
+        *paired_gaps_table(
+            args.cells, captures_by_arm, qpu_records_by_cell, qpu_kernels, depths,
+            cpu_source_note=qpu_cpu_source_note,
+        ),
+        "",
+    ])
     matched_records_by_cell = captured_records_by_cell if captured_records_by_cell else records_by_cell
     captured_records = [record for records in captured_records_by_cell.values() for record in records]
     captured_model_count = len({
@@ -1671,13 +1678,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         "energy uses the quickest CPU depth that reached the capture's best energy."
         if captured_records_by_cell else None
     )
-    lines += matched_runtime_table(
-        captures, [record for records in matched_records_by_cell.values() for record in records], matched_kernels,
-        source_description=matched_description,
-    ) + [""]
+    lines.extend([
+        *matched_runtime_table(
+            captures, [record for records in matched_records_by_cell.values() for record in records], matched_kernels,
+            source_description=matched_description,
+        ),
+        "",
+    ])
     if seeded_by_cell:
-        lines += seed_lane_table(seeded_by_cell) + [""]
-    lines += physical_scale_table(capture_proposal, args.cells, captured_regimes=captured_regimes) + [""]
+        lines.extend([*seed_lane_table(seeded_by_cell), ""])
+    lines.extend([*physical_scale_table(capture_proposal, args.cells, captured_regimes=captured_regimes), ""])
     if spend_summary is not None:
         lines += [
             "## Physical-pilot spend reconciliation", "",
@@ -1687,7 +1697,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"{'reconcile' if spend_summary['reconciled'] else 'do not reconcile'}.",
             "",
         ]
-    lines += next_test_section(args.cells, records_by_cell, capture_proposal, args.run, captured_regimes) + [""]
+    lines.extend([*next_test_section(args.cells, records_by_cell, capture_proposal, args.run, captured_regimes), ""])
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)

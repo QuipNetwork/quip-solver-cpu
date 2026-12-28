@@ -236,7 +236,7 @@ fn invalid(result: Result<impl Sized, DimerError>, what: &str) {
 #[test]
 fn the_model_is_checked_before_any_sampling() {
     let (graph, tiles, pairs) = tiny();
-    assert!(DimerGraph::new(&graph, &tiles, &pairs).is_ok());
+    let _ = DimerGraph::new(&graph, &tiles, &pairs).expect("tiny fixture is a valid dimer graph");
 
     let mut field = graph.clone();
     field.h[5] = 0.001;

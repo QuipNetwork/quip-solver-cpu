@@ -369,15 +369,6 @@ mod tests {
     }
 
     #[test]
-    fn part_record_carries_scope_and_source() {
-        let top = part("cpu_graph_build", 10);
-        assert_eq!(top.scope, "top_level");
-        assert_eq!(top.source, "tracing");
-        let nested = part("sweep_loop", 10);
-        assert_eq!(nested.scope, "nested");
-    }
-
-    #[test]
     fn report_serializes_stable_schema() {
         let desc = ModelDescriptor {
             model_id: "m".into(),
@@ -401,6 +392,19 @@ mod tests {
             measured_model_ns: 600,
         };
         let rep = build_report(inputs, &snap, 0);
+        let anneal = rep
+            .parts
+            .iter()
+            .find(|p| p.part == "anneal_read")
+            .expect("anneal_read part");
+        assert_eq!(anneal.scope, SCOPE_TOP_LEVEL);
+        let sweep = rep
+            .parts
+            .iter()
+            .find(|p| p.part == "sweep_loop")
+            .expect("sweep_loop part");
+        assert_eq!(sweep.scope, SCOPE_NESTED);
+        assert!(rep.parts.iter().all(|p| p.source == SOURCE_TRACING));
         let json = serde_json::to_string(&rep).expect("serialize");
         assert!(json.contains("\"schema_version\""));
         assert!(json.contains("\"parts\""));

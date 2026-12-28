@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 import quip_msa
+from helpers import ring
 
 KERNELS = ("cpu-sa", "cpu-msa-unit", "cpu-msa-f64")
 
@@ -29,18 +30,6 @@ def test_count_preflight_refuses_large_requests_before_copying_arrays():
             quip_msa.Msa().sample_research(
                 h, empty_edges, empty_j, kernel=kernel, num_sweeps=1, num_reads=2048,
             )
-
-
-def ring(n: int):
-    """A unit-weight ring every kernel accepts; ``planted`` satisfies every bond."""
-
-    def spin(i: int) -> int:
-        return 1 if ((i * 2_654_435_761) >> 7) & 1 else -1
-
-    planted = np.array([spin(i) for i in range(n)], dtype=np.int8)
-    edges = np.array([(i, (i + 1) % n) for i in range(n)], dtype=np.int64)
-    j = np.array([-float(planted[u]) * float(planted[v]) for u, v in edges])
-    return np.zeros(n), edges, j, planted
 
 
 def fractional_pair():

@@ -14,7 +14,7 @@
 //! correct at any valid colouring, so the extra classes cost sweep time rather
 //! than correctness.
 
-use crate::sampler_core::CpuGraph;
+use crate::kernel_common::CpuGraph;
 
 /// A valid partition of the graph's nodes into independent sets.
 #[derive(Debug)]
@@ -77,7 +77,7 @@ mod tests {
     use quip_solver_core::IsingGraph;
 
     fn colored(g: &IsingGraph) -> (Coloring, CpuGraph) {
-        let cpu = CpuGraph::from_base(g);
+        let cpu = CpuGraph::from(g);
         (Coloring::new(&cpu), cpu)
     }
 

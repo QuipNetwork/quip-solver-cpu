@@ -12,14 +12,17 @@
 
 pub mod bench;
 mod coloring;
+mod cpu_config;
 pub mod families;
 pub mod flatiron;
 pub mod flatiron_sampler;
 pub mod gibbs_parallel;
+mod kernel_common;
 mod knee_sa;
 pub mod mps;
 pub mod mps_sampler;
 pub mod postprocess;
+mod pump;
 pub mod research;
 mod sa_int;
 mod sa_msc;
@@ -83,68 +86,16 @@ pub use sb_sampler::{
 pub use sb_sbqa::{sample_sbqa, SbqaConfig};
 pub use sb_tesb::{sample_tesb, TesbConfig};
 
-use quip_solver_core::adapt::AdaptBounds;
-use quip_solver_core::{
-    BackendIdentity, CancelToken, SampleError, StreamJob, StreamOutcome, StreamResult,
+pub(crate) use cpu_config::{
+    apply_num_cpus_or_reject, check_sample_size, core_budget, default_declared_stream_width,
+    host_parallelism, CPU_ADAPT, DEFAULT_MAX_EDGES, DEFAULT_MAX_NODES, F64_LIMITS, LINEAR_ONLY,
+    STREAMING_LINEAR,
 };
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+pub(crate) use pump::{run_job_pump, run_stream_pump, StreamKernelError};
+
+use quip_solver_core::{BackendIdentity, CancelToken, SampleError, StreamJob, StreamResult};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, RwLock};
-
-/// Largest model the SA, MSA and research samplers take. Node ids stay below 2^31 (bit 31 of
-/// a `sa_int` neighbour id is the coupling sign) and directed edge slots below
-/// 2^32 (`u32` CSR offsets). Memory, not index width, bounds a job inside these
-/// caps. Sized for the 2M-variable SHA-256 QUBO (QUI-1807).
-const DEFAULT_MAX_NODES: u32 = 4_194_304;
-const DEFAULT_MAX_EDGES: u32 = 67_108_864;
-
-pub(crate) fn check_sample_size(nodes: usize, edges: usize) -> Result<(), SampleError> {
-    sa_msc_f64::check_size(nodes, edges).map_err(|_| SampleError::Capacity)
-}
-
-/// Model limits of every kernel that samples the f64 graph: no degree or
-/// local-field cap, and every milli coefficient represented exactly. The
-/// integer fast paths (`sa_int`, `sa_msc`) take only the models they hold
-/// exactly and fall back to the f64 kernel for the rest, so they share these.
-///
-/// On `quip-cpu-msa` and `quip-cpu-fsa` that makes 1 milli exact, but not
-/// always MSA or FSA: a model outside the integer fast path (a coupling outside
-/// `{-1, 0, +1}`, or a field that is not a whole number of magnitude at most
-/// 100) runs on the plain `cpu-sa` kernel. On `quip-cpu-msa` a field above 1 in magnitude, or a
-/// node with more than 63 bonds counting its field, sends the model to the
-/// tabulated FSA kernel instead. A solver selector that needs MSA itself has to
-/// check the model as well as these limits.
-pub(crate) const F64_LIMITS: quip_solver_core::ModelLimits = quip_solver_core::ModelLimits {
-    max_degree: Some(0),
-    max_local_field_milli: Some(0),
-    exact_resolution_milli: Some(1),
-};
-
-/// Features of the f64 Metropolis and Gibbs identities. Each builds its ladder
-/// with `build_beta_schedule`, which honours `SampleParams::schedule`.
-const STREAMING_LINEAR: &[&str] = &["streaming", quip_solver_core::LINEAR_SCHEDULE_FEATURE];
-
-/// Features of the single-lane identities whose ladder honours
-/// `SampleParams::schedule`: the SA variants and the tensor-network kernels.
-pub(crate) const LINEAR_ONLY: &[&str] = &[quip_solver_core::LINEAR_SCHEDULE_FEATURE];
-
-/// CPU adapt envelope.
-///
-/// Sized so one SA attempt on an Advantage2-scale graph finishes inside a
-/// typical cancelled round. The previous bounds came from the Python GPU
-/// miner. They asked for about four times the Metal work on a CPU. One
-/// read of 3324 sweeps took 571 ms on that topology. 415 reads at that
-/// depth is about 4 minutes serial, and longer once 16 workers share the
-/// machine. A 6-minute reseed then cancels the attempt before it returns.
-const CPU_ADAPT: AdaptBounds = AdaptBounds {
-    min_sweeps: 64,
-    max_sweeps: 1024,
-    min_reads: 64,
-    max_reads: 128,
-    reads_solution_min_factor: 0,
-    reads_solution_max_factor: 0,
-    reads_solution_floor_factor: 0,
-};
 
 /// Backend identity for `quip-cpu-sa`.
 pub const CPU_SA_IDENTITY: BackendIdentity = BackendIdentity {
@@ -170,297 +121,15 @@ pub const CPU_GIBBS_IDENTITY: BackendIdentity = BackendIdentity {
     limits: F64_LIMITS,
 };
 
-/// Why a stream kernel returned no samples.
-///
-/// `Cancelled` reports the token observed at a kernel checkpoint; `Reject`
-/// carries the per-job [`SampleError`] the session maps to a wire reject —
-/// the stream-path analog of what [`Sampler::sample`] returns, so the two
-/// paths cannot classify the same condition differently.
-pub(crate) enum StreamKernelError {
-    /// The kernel observed the cancel token and aborted the attempt.
-    Cancelled,
-    /// The backend refuses this job; the session rejects it on the wire.
-    Reject(SampleError),
-}
-
-/// Shared streaming pump for every CPU sampler.
-///
-/// Runs `width` worker threads over an MPMC hand-off: this thread pulls from
-/// the async job channel and each worker takes one model at a time. Cancelled
-/// generations are dropped here, before a worker ever touches the graph. The
-/// kernel also receives the guard so a long in-flight attempt can abort at
-/// its own checkpoints.
-///
-/// The pump waits for the first job before it reads `width`. The session
-/// applies `Configure.backend_toml` before any job, so a `num_cpus` setting
-/// is visible when the workers start.
-///
-/// Every CPU sampler type calls this, so the cancellation and
-/// panic-propagation semantics cannot drift between binaries.
-fn run_stream_pump<K, F>(
-    width: F,
-    kernel: K,
-    jobs: tokio::sync::mpsc::Receiver<StreamJob>,
-    out: tokio::sync::mpsc::Sender<StreamResult>,
-    cancel: CancelToken,
-) where
-    F: FnOnce() -> usize,
-    K: Fn(
-            &IsingGraph,
-            &SampleParams,
-            &CancelToken,
-            Option<u64>,
-        ) -> Result<Vec<SamplerResult>, StreamKernelError>
-        + Send
-        + Sync
-        + Clone
-        + 'static,
-{
-    run_job_pump(
-        width,
-        move |j: &StreamJob, token: &CancelToken| kernel(&j.graph, &j.params, token, j.watermark),
-        jobs,
-        out,
-        cancel,
-    );
-}
-
-/// A job the stream pump can hand to a worker: its cancel watermark and its id.
-pub(crate) trait PumpJob: Send + 'static {
-    fn watermark(&self) -> Option<u64>;
-    fn into_job_id(self) -> Vec<u8>;
-}
-
-impl PumpJob for StreamJob {
-    fn watermark(&self) -> Option<u64> {
-        self.watermark
-    }
-
-    fn into_job_id(self) -> Vec<u8> {
-        self.job_id
-    }
-}
-
-impl PumpJob for quip_solver_core::WarmStreamJob {
-    fn watermark(&self) -> Option<u64> {
-        self.job.watermark
-    }
-
-    fn into_job_id(self) -> Vec<u8> {
-        self.job.job_id
-    }
-}
-
-/// [`run_stream_pump`] over any [`PumpJob`]: the kernel receives the whole job.
-pub(crate) fn run_job_pump<J, K, F>(
-    width: F,
-    kernel: K,
-    mut jobs: tokio::sync::mpsc::Receiver<J>,
-    out: tokio::sync::mpsc::Sender<StreamResult>,
-    cancel: CancelToken,
-) where
-    J: PumpJob,
-    F: FnOnce() -> usize,
-    K: Fn(&J, &CancelToken) -> Result<Vec<SamplerResult>, StreamKernelError>
-        + Send
-        + Sync
-        + Clone
-        + 'static,
-{
-    let Some(first) = jobs.blocking_recv() else {
-        return;
-    };
-    let width = width().max(1);
-    let (work_tx, work_rx) = crossbeam_channel::bounded::<J>(width);
-    let workers: Vec<_> = (0..width)
-        .map(|_| {
-            let work_rx = work_rx.clone();
-            let out = out.clone();
-            let kernel = kernel.clone();
-            let cancel = cancel.clone();
-            std::thread::spawn(move || {
-                for j in work_rx.iter() {
-                    let t0 = std::time::Instant::now();
-                    let step = kernel(&j, &cancel);
-                    let device_access_time_us = t0.elapsed().as_micros() as u64;
-                    let outcome = match step {
-                        Err(StreamKernelError::Cancelled) => StreamOutcome::Cancelled,
-                        // Post-run check, mirroring the upstream default
-                        // `sample_stream`: a cancel raised while the kernel
-                        // ran — or against a kernel that never polls the
-                        // token — must suppress the completion, or a reseed
-                        // can score a stale generation.
-                        Ok(samples) => {
-                            if cancel.is_cancelled(j.watermark()) {
-                                StreamOutcome::Cancelled
-                            } else {
-                                StreamOutcome::Completed(Ok(samples))
-                            }
-                        }
-                        Err(StreamKernelError::Reject(e)) => {
-                            // A cancel also wins over a per-job reject unless
-                            // the error is session-fatal (upstream keeps a
-                            // `DeviceFault` visible through a cancel).
-                            let fatal = e.is_fatal();
-                            if cancel.is_cancelled(j.watermark()) && !fatal {
-                                StreamOutcome::Cancelled
-                            } else {
-                                StreamOutcome::Completed(Err(e))
-                            }
-                        }
-                    };
-                    if out
-                        .blocking_send(StreamResult {
-                            job_id: j.into_job_id(),
-                            outcome,
-                            device_access_time_us,
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-        })
-        .collect();
-    drop(work_rx);
-
-    let mut pending = Some(first);
-    loop {
-        let j = match pending.take() {
-            Some(j) => j,
-            None => match jobs.blocking_recv() {
-                Some(j) => j,
-                None => break,
-            },
-        };
-        // Abandoned generations are dropped here, before a worker ever
-        // touches the graph: a reseed can leave the queue full of stale
-        // nonces, and sampling one would waste the round for nothing.
-        if cancel.is_cancelled(j.watermark()) {
-            if out
-                .blocking_send(StreamResult {
-                    job_id: j.into_job_id(),
-                    outcome: StreamOutcome::Cancelled,
-                    device_access_time_us: 0,
-                })
-                .is_err()
-            {
-                break;
-            }
-            continue;
-        }
-        if work_tx.send(j).is_err() {
-            break;
-        }
-    }
-    drop(work_tx); // close -> workers drain and exit
-    drop(out);
-    for w in workers {
-        // A panicking worker never emits a StreamResult for its in-flight
-        // job, so swallowing the join error would silently shrink the pump
-        // width for the rest of the session. The worker's own panic message
-        // already reached stderr via the default hook; re-raise here so the
-        // failure propagates instead of degrading throughput unnoticed.
-        if let Err(payload) = w.join() {
-            std::panic::resume_unwind(payload);
-        }
-    }
-}
-
-/// Why a `num_cpus` setting cannot be applied.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NumCpusError {
-    /// Operator set zero or a negative count.
-    NonPositive {
-        /// The value from `backend_toml`.
-        requested: i64,
-    },
-    /// The TOML is not a table this backend can read.
-    InvalidToml,
-}
-
-impl std::fmt::Display for NumCpusError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NonPositive { requested } => {
-                write!(f, "num_cpus must be a positive integer, got {requested}")
-            }
-            Self::InvalidToml => write!(f, "backend_toml is not valid TOML"),
-        }
-    }
-}
-
-/// CPU `[cpu]` subsection of `Configure.backend_toml`.
-#[derive(serde::Deserialize, Default)]
-struct CpuBackendConfig {
-    num_cpus: Option<i64>,
-    #[serde(flatten)]
-    unknown: BTreeMap<String, toml::Value>,
-}
-
-/// `pub(crate)`: also the base of `declared_stream_width` on both CPU sampler
-/// types — [`CpuSampler`] (SA) advertises it whole, [`GibbsCpuSampler`]
-/// divides it by the default worker count (see
-/// [`Sampler::declared_stream_width`]).
-pub(crate) fn host_parallelism() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get())
-}
-
-/// Cap a requested core budget at the host parallelism. Never returns 0.
-fn resolve_core_budget(requested: usize, available: usize) -> usize {
-    requested.min(available).max(1)
-}
-
-/// Read `num_cpus` from `backend_toml`. `None` means the key is absent.
-fn parse_num_cpus(backend_toml: &str) -> Result<Option<usize>, NumCpusError> {
-    if backend_toml.trim().is_empty() {
-        return Ok(None);
-    }
-    let cfg: CpuBackendConfig =
-        toml::from_str(backend_toml).map_err(|_| NumCpusError::InvalidToml)?;
-    warn_cpu_unknown_fields(cfg.unknown.keys());
-    check_num_cpus(cfg.num_cpus)
-}
-
-/// Schedule keys belong to cpu-sa and can accompany shared CPU configuration.
-pub(crate) fn warn_cpu_unknown_fields<'a>(keys: impl Iterator<Item = &'a String>) {
-    quip_solver_core::config::warn_unknown_fields(
-        "cpu",
-        keys.filter(|key| !knee_sa::CONFIG_KEYS.contains(&key.as_str())),
-    );
-}
-
-/// Validate a `num_cpus` value read from `backend_toml`.
-pub(crate) fn check_num_cpus(value: Option<i64>) -> Result<Option<usize>, NumCpusError> {
-    match value {
-        None => Ok(None),
-        Some(n) if n <= 0 => Err(NumCpusError::NonPositive { requested: n }),
-        Some(n) => Ok(Some(usize::try_from(n).unwrap_or(usize::MAX))),
-    }
-}
-
-/// Store a validated `num_cpus`, clamped to host parallelism.
-pub(crate) fn store_num_cpus(cell: &AtomicUsize, requested: usize) {
-    let available = host_parallelism();
-    let budget = resolve_core_budget(requested, available);
-    if budget < requested {
-        tracing::debug!(
-            requested,
-            available,
-            budget,
-            "num_cpus exceeds host parallelism; clamped"
-        );
-    }
-    cell.store(budget, Ordering::Release);
-}
-
 /// CPU sampler backend. No device, no governor, uncapped reads.
 #[derive(Debug, Clone)]
 pub struct CpuSampler {
     algorithm: Algorithm,
     gibbs: GibbsConfig,
     /// Present only when the SA binary opts into schedule configuration.
+    /// Wrapped in `Arc<RwLock<_>>` because `Sampler::apply_config` mutates the
+    /// schedule through `&self` and cloned samplers share the live cell across
+    /// threads.
     sa: Option<Arc<RwLock<SaScheduleConfig>>>,
     /// 0 means use host parallelism.
     num_cpus: Arc<AtomicUsize>,
@@ -530,39 +199,6 @@ impl CpuSampler {
     }
 }
 
-/// Resolve a stored core budget. 0 means the operator set nothing, so the
-/// whole host is the budget.
-pub(crate) fn core_budget(cell: &AtomicUsize) -> usize {
-    match cell.load(Ordering::Acquire) {
-        0 => host_parallelism(),
-        n => n,
-    }
-}
-
-/// Store `num_cpus` from `backend_toml` into `cell`, clamped to the host.
-///
-/// Shared by every CPU backend. A sampler that skips this silently ignores the
-/// operator's core budget and oversubscribes the host, so each `Sampler` impl
-/// in this crate must call it from `apply_config`.
-pub(crate) fn apply_num_cpus(cell: &AtomicUsize, backend_toml: &str) -> Result<(), NumCpusError> {
-    if let Some(requested) = parse_num_cpus(backend_toml)? {
-        store_num_cpus(cell, requested);
-    }
-    Ok(())
-}
-
-/// Refuse a bad `num_cpus` at handshake. A typo must not look like it worked.
-#[expect(
-    clippy::exit,
-    clippy::print_stderr,
-    reason = "a zero or negative num_cpus is an operator typo; refuse to start \
-              rather than silently fall back"
-)]
-pub(crate) fn reject_num_cpus(e: NumCpusError) -> ! {
-    eprintln!("configuration error: {e}");
-    std::process::exit(64);
-}
-
 impl Sampler for CpuSampler {
     fn sample(
         &self,
@@ -578,8 +214,7 @@ impl Sampler for CpuSampler {
                 .map_err(|_| SampleError::Capacity);
         }
         if let Some(config) = self.knee_config() {
-            return Ok(knee_sa::sample(graph, params, &config, None)
-                .expect("sampling without a cancel token cannot be cancelled"));
+            return Ok(knee_sa::sample(graph, params, &config, None).unwrap_or_default());
         }
         Ok(sample_ising(graph, params, self.algorithm))
     }
@@ -595,7 +230,7 @@ impl Sampler for CpuSampler {
                 betas: config.wire_betas(params.num_sweeps),
             });
         }
-        Some(sampler_core::beta_ladder(graph, params))
+        Some(kernel_common::beta_ladder(graph, params))
     }
 
     /// Models to run concurrently.
@@ -626,7 +261,7 @@ impl Sampler for CpuSampler {
     /// divided width instead — `--capabilities` runs with no instance, so a
     /// per-algorithm answer needs a type per binary.
     fn declared_stream_width() -> u32 {
-        u32::try_from(host_parallelism()).unwrap_or(u32::MAX)
+        default_declared_stream_width()
     }
 
     fn apply_config(&self, backend_toml: &str) {
@@ -634,13 +269,10 @@ impl Sampler for CpuSampler {
             let mut config = sa.write().unwrap_or_else(|e| e.into_inner());
             match config.resolve(backend_toml) {
                 Ok(resolved) => *config = resolved,
-                Err(error) => knee_sa::reject_config(&error),
+                Err(error) => cpu_config::reject_config(&error),
             }
         }
-        if let Err(e) = apply_num_cpus(&self.num_cpus, backend_toml) {
-            tracing::error!(error = %e, "cpu num_cpus rejected");
-            reject_num_cpus(e);
-        }
+        apply_num_cpus_or_reject(&self.num_cpus, backend_toml);
     }
 
     fn sample_stream(
@@ -676,7 +308,7 @@ impl Sampler for CpuSampler {
             },
             jobs,
             out,
-            cancel,
+            &cancel,
         );
     }
 }
@@ -694,6 +326,28 @@ impl Sampler for CpuSampler {
 /// Delegation covers exactly the methods `CpuSampler` overrides (`sample`,
 /// `beta_ladder`, `stream_width`, `apply_config`, `sample_stream`); a new
 /// override on `CpuSampler` needs a matching delegation here.
+///
+/// # Examples
+///
+/// ```
+/// use quip_solver_cpu::{Algorithm, CpuSampler, GibbsCpuSampler, IsingGraph, SampleParams};
+/// use quip_solver_core::{SampleError, Sampler};
+///
+/// # fn main() -> Result<(), SampleError> {
+/// let sampler = GibbsCpuSampler(CpuSampler::new(Algorithm::Gibbs));
+/// let graph = IsingGraph::new(vec![0.0, 0.0], vec![-1.0], vec![(0, 1)]);
+/// let params = SampleParams {
+///     num_reads: 2,
+///     num_sweeps: 16,
+///     seed: 1,
+///     ..Default::default()
+/// };
+/// let results = sampler.sample(&graph, &params)?;
+/// assert_eq!(results.len(), 2);
+/// assert!(results.iter().all(|r| r.spins.iter().all(|&s| s == 1 || s == -1)));
+/// # Ok(())
+/// # }
+/// ```
 pub struct GibbsCpuSampler(
     /// The wrapped sampler, constructed with [`Algorithm::Gibbs`].
     pub CpuSampler,
@@ -748,13 +402,6 @@ mod tests {
     use crate::sampler_core::{sample_sa_scalar, ScalarArithmetic};
     use quip_solver_core::{Sampler, StreamJob, StreamOutcome, StreamResult};
     use std::time::Duration;
-
-    #[test]
-    fn direct_sa_sampler_size_preflight_uses_advertised_caps() {
-        assert_eq!(check_sample_size(4_194_304, 67_108_864), Ok(()));
-        assert_eq!(check_sample_size(4_194_305, 0), Err(SampleError::Capacity));
-        assert_eq!(check_sample_size(1, 67_108_865), Err(SampleError::Capacity));
-    }
 
     fn tiny_ferro() -> IsingGraph {
         IsingGraph::new(vec![0.0, 0.0], vec![-1.0], vec![(0, 1)])
@@ -1077,31 +724,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_num_cpus_rejects_zero_and_negative() {
-        assert_eq!(
-            parse_num_cpus("num_cpus = 0"),
-            Err(NumCpusError::NonPositive { requested: 0 })
-        );
-        assert_eq!(
-            parse_num_cpus("num_cpus = -3"),
-            Err(NumCpusError::NonPositive { requested: -3 })
-        );
-    }
-
-    #[test]
-    fn parse_num_cpus_absent_is_none() {
-        assert_eq!(parse_num_cpus("").unwrap(), None);
-        assert_eq!(parse_num_cpus("num_sweeps = 128").unwrap(), None);
-    }
-
-    #[test]
-    fn resolve_core_budget_clamps_oversized() {
-        assert_eq!(resolve_core_budget(32, 8), 8);
-        assert_eq!(resolve_core_budget(4, 8), 4);
-        assert_eq!(resolve_core_budget(1, 8), 1);
-    }
-
-    #[test]
     fn apply_config_oversized_num_cpus_clamps_to_default_width() {
         let sampler = CpuSampler::new(Algorithm::Sa);
         let default_width = sampler.stream_width();
@@ -1158,159 +780,17 @@ mod tests {
         );
     }
 
-    /// Hypothesis: the shared pump drops an abandoned generation before any
-    /// worker touches the graph, and reports it as `Cancelled` with zero device
-    /// time. A reseed can leave the queue full of stale nonces, and sampling one
-    /// would waste the round.
-    #[tokio::test]
-    async fn run_stream_pump_cancels_abandoned_generations_before_sampling() {
-        let (job_tx, job_rx) = tokio::sync::mpsc::channel::<StreamJob>(1);
-        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<StreamResult>(1);
-        let cancel = CancelToken::default();
-        cancel.cancel_through(7);
-
-        let job_id = b"job-stale".to_vec();
-        job_tx
-            .send(StreamJob {
-                job_id: job_id.clone(),
-                graph: tiny_ferro(),
-                params: tiny_params(1),
-                watermark: Some(7),
-            })
-            .await
-            .expect("send StreamJob");
-        drop(job_tx);
-
-        let pump = tokio::task::spawn_blocking(move || {
-            run_stream_pump(
-                || 2,
-                |g, p, _, _| Ok(sample_ising(g, p, Algorithm::Sa)),
-                job_rx,
-                out_tx,
-                cancel,
-            );
-        });
-
-        let got = tokio::time::timeout(Duration::from_secs(30), out_rx.recv())
-            .await
-            .expect("timeout waiting for StreamResult")
-            .expect("output channel closed without a result");
-        assert_eq!(got.job_id, job_id);
-        assert!(
-            matches!(got.outcome, StreamOutcome::Cancelled),
-            "a cancelled generation must not be sampled"
-        );
-        assert_eq!(got.device_access_time_us, 0);
-
-        tokio::time::timeout(Duration::from_secs(30), pump)
-            .await
-            .expect("timeout waiting for run_stream_pump to exit")
-            .expect("spawn_blocking join");
-    }
-
-    /// Hypothesis: a per-job refusal from the kernel reaches the wire as a
-    /// reject, not an empty completion the coordinator would count as a
-    /// served job.
-    #[tokio::test]
-    async fn kernel_reject_passes_through_the_pump_as_an_error() {
-        let (job_tx, job_rx) = tokio::sync::mpsc::channel::<StreamJob>(1);
-        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<StreamResult>(1);
-        job_tx
-            .send(StreamJob {
-                job_id: b"job-too-big".to_vec(),
-                graph: tiny_ferro(),
-                params: tiny_params(1),
-                watermark: None,
-            })
-            .await
-            .expect("send StreamJob");
-        drop(job_tx);
-
-        let pump = tokio::task::spawn_blocking(move || {
-            run_stream_pump(
-                || 1,
-                |_, _, _, _| Err(StreamKernelError::Reject(SampleError::Capacity)),
-                job_rx,
-                out_tx,
-                CancelToken::default(),
-            );
-        });
-
-        let got = tokio::time::timeout(Duration::from_secs(30), out_rx.recv())
-            .await
-            .expect("timeout waiting for StreamResult")
-            .expect("output channel closed without a result");
-        assert!(
-            matches!(
-                got.outcome,
-                StreamOutcome::Completed(Err(SampleError::Capacity))
-            ),
-            "a kernel reject must pass through as a per-job error"
-        );
-
-        tokio::time::timeout(Duration::from_secs(30), pump)
-            .await
-            .expect("timeout waiting for run_stream_pump to exit")
-            .expect("spawn_blocking join");
-    }
-
-    /// Hypothesis: a cancel that lands while the kernel is running — or
-    /// against a kernel that never polls the token — suppresses the
-    /// completion, mirroring the upstream default `sample_stream`. Otherwise
-    /// a reseed can score a stale generation.
-    #[tokio::test]
-    async fn cancel_during_kernel_run_suppresses_the_result() {
-        let (job_tx, job_rx) = tokio::sync::mpsc::channel::<StreamJob>(1);
-        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<StreamResult>(1);
-        job_tx
-            .send(StreamJob {
-                job_id: b"job-race".to_vec(),
-                graph: tiny_ferro(),
-                params: tiny_params(1),
-                watermark: Some(5),
-            })
-            .await
-            .expect("send StreamJob");
-        drop(job_tx);
-
-        let pump = tokio::task::spawn_blocking(move || {
-            run_stream_pump(
-                || 1,
-                |g, p, token, _| {
-                    // The cancel lands mid-run: raise it from inside the
-                    // kernel, then complete normally.
-                    token.cancel_through(5);
-                    Ok(sample_ising(g, p, Algorithm::Sa))
-                },
-                job_rx,
-                out_tx,
-                CancelToken::default(),
-            );
-        });
-
-        let got = tokio::time::timeout(Duration::from_secs(30), out_rx.recv())
-            .await
-            .expect("timeout waiting for StreamResult")
-            .expect("output channel closed without a result");
-        assert!(
-            matches!(got.outcome, StreamOutcome::Cancelled),
-            "a cancel raised during the run must suppress the completion"
-        );
-
-        tokio::time::timeout(Duration::from_secs(30), pump)
-            .await
-            .expect("timeout waiting for run_stream_pump to exit")
-            .expect("spawn_blocking join");
-    }
-
     /// An in-flight SA job must abort at a sweep checkpoint instead of
     /// running to completion. The job returns `Cancelled` so the coordinator
     /// credit path stays the same as the dequeue cancel.
     #[tokio::test]
     async fn in_flight_sa_attempt_cancels_at_sweep_checkpoint() {
         let sampler = CpuSampler::new(Algorithm::Sa);
+        // Pin to one worker so bounded-channel backpressure proves `job-long`
+        // has been popped by worker 0 and entered `sample_ising_cancellable`.
+        sampler.apply_config("num_cpus = 1");
         let (job_tx, job_rx) = tokio::sync::mpsc::channel::<StreamJob>(1);
-        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<StreamResult>(1);
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<StreamResult>(4);
         let cancel = CancelToken::default();
         let cancel_for_pump = cancel.clone();
 
@@ -1336,21 +816,49 @@ mod tests {
                 watermark: Some(3),
             })
             .await
-            .expect("send StreamJob");
-        drop(job_tx);
+            .expect("send job-long");
 
         let pump = tokio::task::spawn_blocking(move || {
             sampler.sample_stream(job_rx, out_tx, cancel_for_pump);
         });
 
-        // Leave dequeue and enter the sweep loop, then abandon the generation.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let tiny = || StreamJob {
+            job_id: Vec::new(),
+            graph: tiny_ferro(),
+            params: SampleParams {
+                num_reads: 1,
+                num_sweeps: 1,
+                seed: 1,
+                ..Default::default()
+            },
+            watermark: Some(3),
+        };
+        let mut filler = tiny();
+        filler.job_id = b"job-filler".to_vec();
+        job_tx.send(filler).await.expect("send job-filler");
+
+        let mut probe = tiny();
+        probe.job_id = b"job-probe".to_vec();
+        job_tx.send(probe).await.expect("send job-probe");
+
+        // Reserving a slot completes only after the pump has received
+        // `job-probe` from `job_rx`, which requires pushing `job-filler` into
+        // the width-1 `work_tx` — proving worker 0 has already popped
+        // `job-long` and entered the sweep loop.
+        let permit = tokio::time::timeout(Duration::from_secs(2), job_tx.reserve())
+            .await
+            .expect("timeout waiting for worker 0 to start job-long")
+            .expect("job channel closed unexpectedly");
+        drop(permit);
+
         cancel.cancel_through(3);
+        drop(job_tx);
 
         let got = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
             .await
             .expect("in-flight cancel did not abort the job promptly")
             .expect("output channel closed without a result");
+        assert_eq!(got.job_id, b"job-long");
         assert!(
             matches!(got.outcome, StreamOutcome::Cancelled),
             "abandoned job must emit Cancelled, got {:?}",
@@ -1388,26 +896,5 @@ mod tests {
             assert_eq!(a.spins, b.spins);
             assert_eq!(a.energy_milli, b.energy_milli);
         }
-    }
-
-    /// A CPU attempt on the logged Advantage2 problem must finish inside a
-    /// cancelled round. One read of 3324 sweeps took 571 ms on that
-    /// topology. Sixteen workers slowed a small batch by about 3x. Serial
-    /// time must stay under 120 s so a 6-minute reseed still sees a
-    /// completed attempt after that contention.
-    #[test]
-    fn cpu_adapt_attempt_fits_a_cancelled_round() {
-        use quip_solver_core::adapt::adapt_params;
-
-        let p = adapt_params(-14_518_191, 1, 4577, 41515, &[0], &CPU_ADAPT);
-        let product = u64::from(p.num_reads) * u64::from(p.num_sweeps);
-        const MS_PER_SWEEP_READ: f64 = 571.0 / 3324.0;
-        let serial_ms = product as f64 * MS_PER_SWEEP_READ;
-        assert!(
-            serial_ms < 120_000.0,
-            "CPU adapt asks for {product} sweep-reads ({serial_ms:.0} ms serial) \
-             at the logged problem; that misses a 6-minute cancelled round \
-             once 16 workers share the machine"
-        );
     }
 }

@@ -14,7 +14,8 @@
 //! bounded by `MpsConfig::anneal_work_budget`, which is a function of the
 //! problem rather than of the clock, plus the pump's dequeue check.
 
-use crate::sampler_core::{polish_from, CpuGraph};
+use crate::kernel_common::CpuGraph;
+use crate::sampler_core::polish_from;
 use order::ChainProblem;
 use quip_protocol::scoring::energy_milli;
 use quip_solver_core::{IsingGraph, SampleParams, SamplerResult};
@@ -299,8 +300,8 @@ pub fn sample_ising_mps(
     }
 
     let (steps, polish_sweeps) = schedule::split_sweeps(params.num_sweeps);
-    let cpu = CpuGraph::from_base(graph);
-    let chain = ChainProblem::from_graph(graph);
+    let cpu = CpuGraph::from(graph);
+    let chain = ChainProblem::from(graph);
     let chi = select_chi(n, chain.span_sum(), steps, cfg);
     let annealed = match cfg.init {
         InitMode::Anneal => Some(anneal(&chain, graph, params, steps, chi, cfg)),
@@ -311,11 +312,7 @@ pub fn sample_ising_mps(
         .map(|read_idx| {
             // Distinct stream per read, identical derivation to the SA kernel;
             // seed 0 still diversifies through the read index.
-            let seed = params
-                .seed
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                .wrapping_add(read_idx as u64)
-                .wrapping_add(1);
+            let seed = crate::kernel_common::read_seed(params.seed, read_idx);
             let mut rng = SmallRng::seed_from_u64(seed);
             let mut spins = vec![1i8; n];
             match &annealed {
@@ -638,11 +635,13 @@ mod tests {
     /// Exhaustive minimum over all `2^n` configurations. Only for `n <= 20`.
     fn brute_force_min(g: &IsingGraph) -> i64 {
         let n = g.h.len();
+        debug_assert!(n <= 20, "brute_force_min is only for n <= 20, got {n}");
         let mut best = i64::MAX;
+        let mut spins = vec![1i8; n];
         for mask in 0..(1u32 << n) {
-            let spins: Vec<i8> = (0..n)
-                .map(|i| if (mask >> i) & 1 == 0 { 1i8 } else { -1 })
-                .collect();
+            for (i, spin) in spins.iter_mut().enumerate() {
+                *spin = if (mask >> i) & 1 == 0 { 1i8 } else { -1 };
+            }
             best = best.min(score_energy(&spins, &g.h, &g.j, &g.edges));
         }
         best
@@ -769,9 +768,10 @@ mod tests {
             "the average sampler read ({sampler_mean}) must beat the best of 2048 \
              random draws ({random_best}); random mean was {random_mean}"
         );
+        // Exact exhaustive optimum of fixed instance random_sparse(24, 60, 4242).
+        const EXACT_OPT: i64 = -43_000;
         assert_eq!(
-            sampler_best,
-            brute_force_min(&g),
+            sampler_best, EXACT_OPT,
             "the best read must reach the true optimum"
         );
     }
@@ -940,21 +940,16 @@ mod tests {
     use rand::Rng;
 
     #[test]
-    fn the_same_seed_produces_byte_identical_results() {
+    fn seed_controls_output_deterministically() {
         let g = random_sparse(24, 60, 808);
         let first = sample_ising_mps(&g, &params(16, 128, 71), &cfg(8));
         let second = sample_ising_mps(&g, &params(16, 128, 71), &cfg(8));
         assert_eq!(first, second);
-    }
 
-    #[test]
-    fn different_seeds_produce_different_results() {
-        let g = random_sparse(24, 60, 808);
-        let a = sample_ising_mps(&g, &params(16, 128, 71), &cfg(8));
-        let b = sample_ising_mps(&g, &params(16, 128, 72), &cfg(8));
+        let other = sample_ising_mps(&g, &params(16, 128, 72), &cfg(8));
         assert_ne!(
-            a.iter().map(|r| &r.spins).collect::<Vec<_>>(),
-            b.iter().map(|r| &r.spins).collect::<Vec<_>>(),
+            first.iter().map(|r| &r.spins).collect::<Vec<_>>(),
+            other.iter().map(|r| &r.spins).collect::<Vec<_>>(),
             "the seed must reach the sampler"
         );
     }
@@ -1083,7 +1078,7 @@ mod tests {
                 .map(|b| if b { 1i8 } else { -1i8 })
                 .collect();
             let g = IsingGraph::new(h, j, edges);
-            let chain = ChainProblem::from_graph(&g);
+            let chain = ChainProblem::from(&g);
 
             // Same configuration expressed in chain order.
             let chain_spins: Vec<i8> = chain
@@ -1116,7 +1111,7 @@ mod tests {
     #[test]
     fn the_anneal_at_chi_one_never_grows_a_bond() {
         let g = random_sparse(24, 60, 1111);
-        let chain = ChainProblem::from_graph(&g);
+        let chain = ChainProblem::from(&g);
         let state = anneal(&chain, &g, &params(8, 64, 5), 64, 1, &cfg(1));
         assert_eq!(
             state.max_bond(),
@@ -1165,7 +1160,7 @@ mod tests {
     #[test]
     fn the_bond_one_path_cannot_break_a_symmetry_but_solves_once_a_field_does() {
         let g = ferro_chain(32);
-        let chain = ChainProblem::from_graph(&g);
+        let chain = ChainProblem::from(&g);
         let state = anneal(&chain, &g, &params(16, 96, 79), 96, 1, &cfg(1));
         let plus = std::f64::consts::FRAC_1_SQRT_2;
         for k in 0..state.num_sites() {

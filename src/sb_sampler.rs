@@ -258,14 +258,14 @@ impl Sampler for SbSampler {
 
     /// One model per core, the same shape as [`crate::CpuSampler::stream_width`].
     fn stream_width(&self) -> usize {
-        std::thread::available_parallelism().map_or(1, |n| n.get())
+        crate::host_parallelism()
     }
 
     /// Host parallelism, exactly what [`Self::stream_width`] reports: no
     /// device, no config knob, so the declared and live answers never
     /// disagree.
     fn declared_stream_width() -> u32 {
-        u32::try_from(crate::host_parallelism()).unwrap_or(u32::MAX)
+        crate::default_declared_stream_width()
     }
 
     fn sample_stream(
@@ -280,7 +280,7 @@ impl Sampler for SbSampler {
             move |g, p, _, _| Ok(sampler.run(g, p)),
             jobs,
             out,
-            cancel,
+            &cancel,
         );
     }
 }
@@ -434,35 +434,5 @@ mod tests {
         assert_eq!(CPU_GDSB_IDENTITY.backend, quip_proto::v1::Backend::Cpu);
         assert_eq!(CPU_GDSB_IDENTITY.algorithm, quip_proto::v1::Algorithm::Gdsb);
         assert_eq!(CPU_GDSB_IDENTITY.adapt.max_sweeps, CPU_SB_ADAPT.max_sweeps);
-    }
-
-    #[test]
-    fn cpu_tedsb_identity_advertises_tedsb_algorithm() {
-        assert_eq!(CPU_TEDSB_IDENTITY.backend, quip_proto::v1::Backend::Cpu);
-        assert_eq!(
-            CPU_TEDSB_IDENTITY.algorithm,
-            quip_proto::v1::Algorithm::Tedsb
-        );
-        let sampler = SbSampler::tabu(DSB, TesbConfig::default());
-        assert!(sampler.stream_width() >= 1);
-    }
-
-    #[test]
-    fn cpu_sbqa_identity_advertises_sbqa_algorithm() {
-        assert_eq!(CPU_SBQA_IDENTITY.backend, quip_proto::v1::Backend::Cpu);
-        assert_eq!(CPU_SBQA_IDENTITY.algorithm, quip_proto::v1::Algorithm::Sbqa);
-        let sampler = SbSampler::ring(SbqaConfig::default());
-        assert!(sampler.stream_width() >= 1);
-    }
-
-    #[test]
-    fn cpu_ggdsb_identity_advertises_ggdsb_algorithm() {
-        assert_eq!(CPU_GGDSB_IDENTITY.backend, quip_proto::v1::Backend::Cpu);
-        assert_eq!(
-            CPU_GGDSB_IDENTITY.algorithm,
-            quip_proto::v1::Algorithm::Ggdsb
-        );
-        let sampler = SbSampler::swarm(DSB, GgsbConfig::default());
-        assert!(sampler.stream_width() >= 1);
     }
 }

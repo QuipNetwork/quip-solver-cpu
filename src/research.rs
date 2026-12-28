@@ -207,6 +207,18 @@ fn validate_common(
     if params.num_sweeps == 0 {
         return invalid("num_sweeps must be at least 1; got 0".to_owned());
     }
+    check_research_betas(graph, params, start)?;
+    check_finite_coefficients(graph)?;
+    check_research_edges(graph, nodes)
+}
+
+/// The beta range (default or supplied) and any start beta are usable and
+/// run cold-ward.
+fn check_research_betas(
+    graph: &IsingGraph,
+    params: &SampleParams,
+    start: Option<SeededStart<'_>>,
+) -> Result<(), ResearchError> {
     let (label, (hot, cold)) = match params.beta_range {
         Some(range) => ("", range),
         None => ("default ", default_ising_beta_range(graph)),
@@ -225,12 +237,22 @@ fn validate_common(
     if let Some(start_beta) = start.and_then(|s| s.start_beta) {
         beta("start", start_beta)?;
     }
+    Ok(())
+}
+
+/// Every field and coupling is finite.
+fn check_finite_coefficients(graph: &IsingGraph) -> Result<(), ResearchError> {
     if let Some(i) = graph.h.iter().position(|v| !v.is_finite()) {
         return invalid(format!("h[{i}] is not finite"));
     }
     if let Some(k) = graph.j.iter().position(|v| !v.is_finite()) {
         return invalid(format!("J[{k}] is not finite"));
     }
+    Ok(())
+}
+
+/// Every edge is in range, is not a self-loop, and appears once.
+fn check_research_edges(graph: &IsingGraph, nodes: usize) -> Result<(), ResearchError> {
     if let Some(k) = graph
         .edges
         .iter()
@@ -281,6 +303,25 @@ fn validate_seeds(
 /// [`ResearchError::SeededScalarUnsupported`] for a seeded scalar request;
 /// [`ResearchError::MemoryLimit`] from the 8 GiB memory cap;
 /// [`ResearchError::Cancelled`] when `cancel` fires.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use quip_solver_cpu::{sample_research, IsingGraph, ResearchKernel, SampleParams};
+///
+/// let graph = IsingGraph::new(vec![0.0, 0.0], vec![-1.0], vec![(0, 1)]);
+/// let params = SampleParams {
+///     num_reads: 4,
+///     num_sweeps: 16,
+///     seed: 1,
+///     ..Default::default()
+/// };
+/// let out = sample_research(&graph, &params, ResearchKernel::Msa, None, None)?;
+/// assert_eq!(out.spins.len(), 4);
+/// # Ok(())
+/// # }
+/// ```
 pub fn sample_research(
     graph: &IsingGraph,
     params: &SampleParams,
@@ -766,14 +807,15 @@ mod tests {
             .expect_err("refused");
         assert!(is_unsupported_unit(&err), "{err:?}");
         // The float kernel has no degree limit.
-        assert!(sample_research(
+        let out = sample_research(
             &star,
             &params(4, 8, 1),
             ResearchKernel::FloatMsa,
             None,
-            None
+            None,
         )
-        .is_ok());
+        .expect("float kernel accepts high-degree star");
+        assert_eq!(out.spins.len(), 4);
     }
 
     #[test]

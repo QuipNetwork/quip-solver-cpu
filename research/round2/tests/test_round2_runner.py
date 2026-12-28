@@ -24,10 +24,8 @@ from typing import Any
 
 import numpy as np
 import pytest
-
-from quip_solver_dwave import regimes, round2_io
-
 import round2_runner as runner
+from quip_solver_dwave import regimes, round2_io
 
 BUNDLE_EDGES = np.array([[0, 1], [1, 2]], dtype=np.int64)
 
@@ -690,7 +688,7 @@ def test_execute_cpu_job_rejects_a_reconstruction_that_disagrees_with_the_bundle
     _cubic_dimer_bundle(tmp_path, _nonce(0), unit_hash="not-the-real-hash")
     monkeypatch.setattr(runner, "_msa", lambda: _fake_msa_module(_FakeSampler()))
     job = _job("cubic-dimer-pm1", _nonce(0), kernel="cpu-msa-unit")
-    with pytest.raises(runner.RunnerError, match="unit_kernel_input_hash|does not match"):
+    with pytest.raises(runner.RunnerError, match=r"unit_kernel_input_hash|does not match"):
         runner.execute_cpu_job(job, tmp_path)
 
 
@@ -706,7 +704,7 @@ def test_execute_cpu_job_accepts_a_reconstruction_that_matches_the_bundle(tmp_pa
     _cubic_dimer_bundle(tmp_path, _nonce(0), unit_hash=correct_hash)
     monkeypatch.setattr(runner, "_msa", lambda: _fake_msa_module(_FakeSampler()))
     job = _job("cubic-dimer-pm1", _nonce(0), kernel="cpu-msa-unit")
-    record, samples = runner.execute_cpu_job(job, tmp_path)
+    record, _ = runner.execute_cpu_job(job, tmp_path)
     assert record["exit_ok"] is True
     assert record["unsupported"] is False
 
@@ -1001,7 +999,7 @@ def test_run_subprocess_with_hard_deadline_lets_a_quick_process_finish():
 def test_run_subprocess_with_hard_deadline_kills_a_hung_process():
     pids = []
     start = time.perf_counter()
-    exit_ok, wall_s = runner.run_subprocess_with_hard_deadline(
+    exit_ok, _ = runner.run_subprocess_with_hard_deadline(
         [sys.executable, "-c", "import time; time.sleep(30)"],
         hard_deadline_s=0.2,
         on_spawn=pids.append,
@@ -1015,18 +1013,18 @@ def test_run_subprocess_with_hard_deadline_kills_a_hung_process():
 
 
 def test_run_subprocess_with_hard_deadline_kills_the_child_and_raises_on_sigterm():
-    pids: list = []
-    timer = threading.Timer(0.2, lambda: os.kill(os.getpid(), signal.SIGTERM))
-    timer.start()
-    try:
-        with pytest.raises(runner.Cancelled):
-            runner.run_subprocess_with_hard_deadline(
-                [sys.executable, "-c", "import time; time.sleep(30)"],
-                hard_deadline_s=30.0,
-                on_spawn=pids.append,
-            )
-    finally:
-        timer.cancel()
+    pids: list[int] = []
+
+    def on_spawn(pid: int) -> None:
+        pids.append(pid)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    with pytest.raises(runner.Cancelled):
+        runner.run_subprocess_with_hard_deadline(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            hard_deadline_s=30.0,
+            on_spawn=on_spawn,
+        )
     assert len(pids) == 1
     with pytest.raises(ProcessLookupError):
         os.kill(pids[0], 0)
