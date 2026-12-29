@@ -1,7 +1,9 @@
 # Tests, release binaries, and GitHub Releases. Translated from .gitlab-ci.yml.
-# Linux jobs run in ghcr.io/quipnetwork/quip-solver-cpu/ci-toolchain@sha256:89c11fed33ad62550a49b1aefd779010b0f5834493e35afafb32b09587b94fc4.
-# After a Toolchain rebuild, replace this digest with the one that job prints.
-# GHCR must contain the digest before these jobs can start.
+# Linux jobs run in ghcr.io/quipnetwork/quip-solver-cpu/ci-toolchain:06c2860a4ad2650b.
+# The tag is the first 16 hex digits of the SHA-256 of
+# .gitlab/ci-toolchain.Dockerfile. The toolchain job calls toolchain.yml, which
+# checks that hash against the pin and builds the tag when GHCR lacks it.
+# A Dockerfile change needs a matching change to every pin in this file.
 name: CI
 
 on:
@@ -13,6 +15,10 @@ on:
 
 permissions: {}
 
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: ci-quip-solver-cpu-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -20,13 +26,21 @@ concurrency:
 env:
   CARGO_HOME: ${{ github.workspace }}/.cargo
   CARGO_TERM_COLOR: always
-  TOOLCHAIN_IMAGE: ghcr.io/quipnetwork/quip-solver-cpu/ci-toolchain@sha256:89c11fed33ad62550a49b1aefd779010b0f5834493e35afafb32b09587b94fc4
+  TOOLCHAIN_IMAGE: ghcr.io/quipnetwork/quip-solver-cpu/ci-toolchain:06c2860a4ad2650b
   # Three platforms times the manifest's binary count. A new binary updates this.
   ASSET_COUNT: "84"
 
 jobs:
+  toolchain:
+    name: toolchain
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/toolchain.yml
+
   test:
     name: test
+    needs: [toolchain]
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
@@ -36,7 +50,7 @@ jobs:
       contents: read
       packages: read
     container:
-      image: ghcr.io/quipnetwork/quip-solver-cpu/ci-toolchain@sha256:89c11fed33ad62550a49b1aefd779010b0f5834493e35afafb32b09587b94fc4
+      image: ghcr.io/quipnetwork/quip-solver-cpu/ci-toolchain:06c2860a4ad2650b
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -55,6 +69,7 @@ jobs:
 
   test-py:
     name: test-py
+    needs: [toolchain]
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
@@ -66,7 +81,7 @@ jobs:
     env:
       PYO3_PYTHON: /opt/venv/bin/python
     container:
-      image: ghcr.io/quipnetwork/quip-solver-cpu/ci-toolchain@sha256:89c11fed33ad62550a49b1aefd779010b0f5834493e35afafb32b09587b94fc4
+      image: ghcr.io/quipnetwork/quip-solver-cpu/ci-toolchain:06c2860a4ad2650b
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -87,6 +102,7 @@ jobs:
 
   build-linux-amd64:
     name: build-linux-amd64
+    needs: [toolchain]
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
@@ -100,7 +116,7 @@ jobs:
       BIN_DIR: target/release
       ASSET_SUFFIX: linux-amd64
     container:
-      image: ghcr.io/quipnetwork/quip-solver-cpu/ci-toolchain@sha256:89c11fed33ad62550a49b1aefd779010b0f5834493e35afafb32b09587b94fc4
+      image: ghcr.io/quipnetwork/quip-solver-cpu/ci-toolchain:06c2860a4ad2650b
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -166,6 +182,7 @@ jobs:
 
   build-linux-arm64:
     name: build-linux-arm64
+    needs: [toolchain]
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
@@ -179,7 +196,7 @@ jobs:
       BIN_DIR: target/aarch64-unknown-linux-gnu/release
       ASSET_SUFFIX: linux-arm64
     container:
-      image: ghcr.io/quipnetwork/quip-solver-cpu/ci-toolchain@sha256:89c11fed33ad62550a49b1aefd779010b0f5834493e35afafb32b09587b94fc4
+      image: ghcr.io/quipnetwork/quip-solver-cpu/ci-toolchain:06c2860a4ad2650b
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
