@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "PyO3 binding to the quip-solver-cpu multi-spin annealing kernel"
 license = "AGPL-3.0-or-later"
-repository = "https://gitlab.com/quip.network/quip-solver-cpu"
+repository = "https://github.com/QuipNetwork/quip-solver-cpu"
 rust-version = "1.97"
 # Ships as a Python wheel built by maturin, never to crates.io: a cdylib with
 # PyO3's extension-module feature cannot link without a Python interpreter.
