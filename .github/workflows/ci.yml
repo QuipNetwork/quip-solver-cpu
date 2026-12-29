@@ -1,0 +1,401 @@
+# Tests, release binaries, and GitHub Releases. Translated from .gitlab-ci.yml.
+# Linux jobs run in ghcr.io/quipnetwork/quip-solver-cpu/ci-toolchain@sha256:89c11fed33ad62550a49b1aefd779010b0f5834493e35afafb32b09587b94fc4.
+# After a Toolchain rebuild, replace this digest with the one that job prints.
+# GHCR must contain the digest before these jobs can start.
+name: CI
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["*"]
+
+permissions: {}
+
+concurrency:
+  group: ci-quip-solver-cpu-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_HOME: ${{ github.workspace }}/.cargo
+  CARGO_TERM_COLOR: always
+  TOOLCHAIN_IMAGE: ghcr.io/quipnetwork/quip-solver-cpu/ci-toolchain@sha256:89c11fed33ad62550a49b1aefd779010b0f5834493e35afafb32b09587b94fc4
+  # Three platforms times the manifest's binary count. A new binary updates this.
+  ASSET_COUNT: "84"
+
+jobs:
+  test:
+    name: test
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-solver-cpu/ci-toolchain@sha256:89c11fed33ad62550a49b1aefd779010b0f5834493e35afafb32b09587b94fc4
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test and lint
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo test --release --features experimental
+          cargo clippy --release --all-targets --all-features -- -D warnings
+
+  test-py:
+    name: test-py
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: read
+    env:
+      PYO3_PYTHON: /opt/venv/bin/python
+    container:
+      image: ghcr.io/quipnetwork/quip-solver-cpu/ci-toolchain@sha256:89c11fed33ad62550a49b1aefd779010b0f5834493e35afafb32b09587b94fc4
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the Python binding
+        working-directory: py
+        run: |
+          set -euo pipefail
+          cargo fmt -- --check
+          maturin develop --release
+          cargo clippy --release -- -D warnings
+          pytest tests -q --durations=10
+
+  build-linux-amd64:
+    name: build-linux-amd64
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: write
+      packages: read
+    env:
+      BIN_DIR: target/release
+      ASSET_SUFFIX: linux-amd64
+    container:
+      image: ghcr.io/quipnetwork/quip-solver-cpu/ci-toolchain@sha256:89c11fed33ad62550a49b1aefd779010b0f5834493e35afafb32b09587b94fc4
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build release binaries
+        run: cargo build --release --bins --features experimental
+
+      - name: Package binaries
+        run: |
+          set -euo pipefail
+          match() { grep "$@" || [ "$?" -eq 1 ]; }
+          pick() { sed -n 's/.*"name":"\([^"]*\)".*/\1/p' | LC_ALL=C sort | tr '\n' ' '; }
+          meta=$(cargo metadata --no-deps --format-version 1)
+          bins=$(printf '%s' "$meta" | tr '{' '\n' | match '"kind":\["bin"\]')
+          prod=$(printf '%s\n' "$bins" | match -v '"required-features"' | pick)
+          exp=$(printf '%s\n' "$bins" | match '"required-features":\[[^]]*"experimental"' | pick)
+          all=$(printf '%s\n' "$bins" | pick)
+          # Word splitting is the delimiter between cargo metadata names.
+          # shellcheck disable=SC2086
+          seen=$(printf '%s\n' $prod $exp | LC_ALL=C sort | tr '\n' ' ')
+          if [ "$seen" != "$all" ]; then
+            echo "a binary target is gated behind a feature other than experimental" >&2
+            echo "  declared: $all" >&2
+            echo "  handled:  $seen" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          : > bins.tsv
+          for track in production experimental; do
+            names=$prod
+            if [ "$track" = experimental ]; then
+              names=$exp
+            fi
+            # shellcheck disable=SC2086
+            for b in $names; do
+              cp "${BIN_DIR}/${b}" "dist/${b}-${ASSET_SUFFIX}"
+              printf '%s\t%s\n' "$track" "$b" >> bins.tsv
+            done
+          done
+          rows=$(wc -l < bins.tsv)
+          rows=${rows//[[:space:]]/}
+          published=$((rows * 3))
+          if [ "$published" -ne "$ASSET_COUNT" ]; then
+            echo "the manifest declares ${rows} binaries, so a tag would publish" >&2
+            echo "${published} assets, but ASSET_COUNT is ${ASSET_COUNT}." >&2
+            echo "A binary target was added or removed. Update ASSET_COUNT." >&2
+            exit 1
+          fi
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-linux-amd64
+          path: |
+            dist/
+            bins.tsv
+          if-no-files-found: error
+
+  build-linux-arm64:
+    name: build-linux-arm64
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: write
+      packages: read
+    env:
+      BIN_DIR: target/aarch64-unknown-linux-gnu/release
+      ASSET_SUFFIX: linux-arm64
+    container:
+      image: ghcr.io/quipnetwork/quip-solver-cpu/ci-toolchain@sha256:89c11fed33ad62550a49b1aefd779010b0f5834493e35afafb32b09587b94fc4
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cross-build release binaries
+        run: cargo build --release --bins --features experimental --target aarch64-unknown-linux-gnu
+
+      - name: Package binaries
+        run: |
+          set -euo pipefail
+          match() { grep "$@" || [ "$?" -eq 1 ]; }
+          pick() { sed -n 's/.*"name":"\([^"]*\)".*/\1/p' | LC_ALL=C sort | tr '\n' ' '; }
+          meta=$(cargo metadata --no-deps --format-version 1)
+          bins=$(printf '%s' "$meta" | tr '{' '\n' | match '"kind":\["bin"\]')
+          prod=$(printf '%s\n' "$bins" | match -v '"required-features"' | pick)
+          exp=$(printf '%s\n' "$bins" | match '"required-features":\[[^]]*"experimental"' | pick)
+          all=$(printf '%s\n' "$bins" | pick)
+          # shellcheck disable=SC2086
+          seen=$(printf '%s\n' $prod $exp | LC_ALL=C sort | tr '\n' ' ')
+          if [ "$seen" != "$all" ]; then
+            echo "a binary target is gated behind a feature other than experimental" >&2
+            echo "  declared: $all" >&2
+            echo "  handled:  $seen" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          : > bins.tsv
+          for track in production experimental; do
+            names=$prod
+            if [ "$track" = experimental ]; then
+              names=$exp
+            fi
+            # shellcheck disable=SC2086
+            for b in $names; do
+              cp "${BIN_DIR}/${b}" "dist/${b}-${ASSET_SUFFIX}"
+              printf '%s\t%s\n' "$track" "$b" >> bins.tsv
+            done
+          done
+          rows=$(wc -l < bins.tsv)
+          rows=${rows//[[:space:]]/}
+          published=$((rows * 3))
+          if [ "$published" -ne "$ASSET_COUNT" ]; then
+            echo "the manifest declares ${rows} binaries, so a tag would publish" >&2
+            echo "${published} assets, but ASSET_COUNT is ${ASSET_COUNT}." >&2
+            echo "A binary target was added or removed. Update ASSET_COUNT." >&2
+            exit 1
+          fi
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-linux-arm64
+          path: dist/
+          if-no-files-found: error
+
+  build-darwin-arm64:
+    name: build-darwin-arm64
+    if: >-
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
+    runs-on: [self-hosted, macOS, arm64]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+    env:
+      BIN_DIR: target/release
+      ASSET_SUFFIX: darwin-arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.97.1"
+
+      - name: Build release binaries
+        run: cargo build --release --bins --features experimental
+
+      - name: Package binaries
+        run: |
+          set -euo pipefail
+          match() { grep "$@" || [ "$?" -eq 1 ]; }
+          pick() { sed -n 's/.*"name":"\([^"]*\)".*/\1/p' | LC_ALL=C sort | tr '\n' ' '; }
+          meta=$(cargo metadata --no-deps --format-version 1)
+          bins=$(printf '%s' "$meta" | tr '{' '\n' | match '"kind":\["bin"\]')
+          prod=$(printf '%s\n' "$bins" | match -v '"required-features"' | pick)
+          exp=$(printf '%s\n' "$bins" | match '"required-features":\[[^]]*"experimental"' | pick)
+          all=$(printf '%s\n' "$bins" | pick)
+          # shellcheck disable=SC2086
+          seen=$(printf '%s\n' $prod $exp | LC_ALL=C sort | tr '\n' ' ')
+          if [ "$seen" != "$all" ]; then
+            echo "a binary target is gated behind a feature other than experimental" >&2
+            echo "  declared: $all" >&2
+            echo "  handled:  $seen" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          : > bins.tsv
+          for track in production experimental; do
+            names=$prod
+            if [ "$track" = experimental ]; then
+              names=$exp
+            fi
+            # shellcheck disable=SC2086
+            for b in $names; do
+              cp "${BIN_DIR}/${b}" "dist/${b}-${ASSET_SUFFIX}"
+              printf '%s\t%s\n' "$track" "$b" >> bins.tsv
+            done
+          done
+          rows=$(wc -l < bins.tsv)
+          rows=${rows//[[:space:]]/}
+          published=$((rows * 3))
+          if [ "$published" -ne "$ASSET_COUNT" ]; then
+            echo "the manifest declares ${rows} binaries, so a tag would publish" >&2
+            echo "${published} assets, but ASSET_COUNT is ${ASSET_COUNT}." >&2
+            echo "A binary target was added or removed. Update ASSET_COUNT." >&2
+            exit 1
+          fi
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-darwin-arm64
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: release
+    needs: [test, test-py, build-linux-amd64, build-linux-arm64, build-darwin-arm64]
+    if: >-
+      always() &&
+      github.ref_type == 'tag' &&
+      needs.test.result == 'success' &&
+      needs.test-py.result == 'success' &&
+      needs.build-linux-amd64.result == 'success' &&
+      needs.build-linux-arm64.result == 'success' &&
+      needs.build-darwin-arm64.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Check the asset set and write the release notes
+        env:
+          ASSET_COUNT: ${{ env.ASSET_COUNT }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          dist=release-assets/dist
+          if [ ! -d "$dist" ]; then
+            dist=release-assets
+          fi
+          tsv=$(find release-assets -name bins.tsv -print -quit)
+          if [ -z "$tsv" ]; then
+            echo "bins.tsv is missing" >&2
+            exit 1
+          fi
+          rows=$(wc -l < "$tsv")
+          rows=${rows//[[:space:]]/}
+          published=$((rows * 3))
+          if [ "$published" -ne "$ASSET_COUNT" ]; then
+            echo "bins.tsv lists ${rows} binaries, which is ${published} assets," >&2
+            echo "but ASSET_COUNT is ${ASSET_COUNT}." >&2
+            exit 1
+          fi
+          shopt -s nullglob
+          for f in "${dist}"/*-linux-amd64; do
+            b=$(basename "$f" -linux-amd64)
+            for p in linux-arm64 darwin-arm64; do
+              if [ ! -f "${dist}/${b}-${p}" ]; then
+                echo "${dist}/${b}-${p} is missing: a build job did not finish" >&2
+                exit 1
+              fi
+            done
+          done
+          count=$(find "$dist" -type f | wc -l)
+          count=${count//[[:space:]]/}
+          if [ "$count" -ne "$ASSET_COUNT" ]; then
+            echo "expected ${ASSET_COUNT} binaries, found ${count}." >&2
+            find "$dist" -type f >&2
+            exit 1
+          fi
+          prod=$(awk -F '\t' '$1=="production"{printf "%s`%s`", s, $2; s=", "}' "$tsv")
+          exp=$(awk -F '\t' '$1=="experimental"{printf "%s`%s`", s, $2; s=", "}' "$tsv")
+          {
+            echo "Each binary is attached for linux-amd64, linux-arm64 and darwin-arm64."
+            echo
+            echo "Production: ${prod}"
+            echo
+            echo "Experimental, published for evaluation and not supported for production mining: ${exp}"
+          } > release.md
+          mv "$dist" dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
+        with:
+          name: quip-solver-cpu ${{ github.ref_name }}
+          body_path: release.md
+          files: dist/*
+          fail_on_unmatched_files: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
