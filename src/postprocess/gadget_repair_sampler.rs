@@ -32,9 +32,7 @@ use super::gadget_repair::{
     GadgetReport, Repair, Structure, Work,
 };
 use super::greedy::{natural_moves, DescentError, Greedy, MoveSources};
-use super::sampler::{
-    greedy_reads, into_result, job_ising, random_states, Failure, Structure as JobStructure,
-};
+use super::sampler::{greedy_reads, job_ising, random_states, Structure as JobStructure};
 use crate::{check_sample_size, run_job_pump, StreamKernelError};
 
 /// The stable id of this binary (FAM-60).
@@ -64,6 +62,22 @@ const ACCEPTED: &[FamilyClaim] = &[FamilyClaim {
 }];
 
 /// The routing gadget repair, with the greedy descent for other jobs.
+///
+/// # Examples
+///
+/// ```
+/// use quip_solver_cpu::{GadgetRepairSampler, IsingGraph, SampleParams};
+/// use quip_solver_core::{SampleError, Sampler};
+///
+/// # fn main() -> Result<(), SampleError> {
+/// let sampler = GadgetRepairSampler::new();
+/// let graph = IsingGraph::new(vec![0.0, 0.0], vec![-1.0], vec![(0, 1)]);
+/// let params = SampleParams { num_reads: 2, seed: 1, ..Default::default() };
+/// let results = sampler.sample(&graph, &params)?;
+/// assert_eq!(results.len(), 2);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Default)]
 pub struct GadgetRepairSampler {
     /// 0 means use host parallelism.
@@ -91,7 +105,7 @@ fn job_reads(
     starts: Option<&[Vec<i8>]>,
     family: Option<&FamilyContext>,
     cancel: Option<(&CancelToken, Option<u64>)>,
-) -> Result<Vec<SamplerResult>, Failure> {
+) -> Result<Vec<SamplerResult>, StreamKernelError> {
     match family.filter(|f| is_routing(f)) {
         Some(family) => gadget_reads(
             graph,
@@ -107,8 +121,8 @@ fn job_reads(
     }
 }
 
-fn declined(reason: &dyn std::fmt::Display) -> Failure {
-    Failure::Rejected(SampleError::Declined(reason.to_string()))
+fn declined(reason: &dyn std::fmt::Display) -> StreamKernelError {
+    StreamKernelError::declined(reason.to_string())
 }
 
 /// The result of the gadget repair on one routing job.
@@ -147,12 +161,8 @@ pub fn routing_reads(
     instance: &Instance,
     work: &Work,
 ) -> Result<RoutingJob, SampleError> {
-    match gadget_reads(graph, params, starts, family_params, instance, work, None) {
-        Ok(job) => Ok(job),
-        Err(Failure::Rejected(error)) => Err(error),
-        // Without a token the schedule never reports a cancel.
-        Err(Failure::Cancelled) => Err(SampleError::Declined("cancelled".to_owned())),
-    }
+    gadget_reads(graph, params, starts, family_params, instance, work, None)
+        .map_err(StreamKernelError::into_sample_error)
 }
 
 fn gadget_reads(
@@ -163,7 +173,7 @@ fn gadget_reads(
     instance: &Instance,
     work: &Work,
     cancel: Option<(&CancelToken, Option<u64>)>,
-) -> Result<RoutingJob, Failure> {
+) -> Result<RoutingJob, StreamKernelError> {
     if instance.node_ids().len() != graph.h.len() || instance.edges().len() != graph.edges.len() {
         return Err(declined(&GadgetError::Fit));
     }
@@ -173,7 +183,7 @@ fn gadget_reads(
     let arcs = arcs_of(instance).map_err(|e| declined(&e))?;
     check_spin_cover(spins, &arcs).map_err(|e| declined(&e))?;
     let structure = Structure::extract(spins, &arcs).map_err(|e| declined(&e))?;
-    let ising = job_ising(graph).map_err(Failure::Rejected)?;
+    let ising = job_ising(graph).map_err(StreamKernelError::Reject)?;
     Repair::check_couplers(&ising, &arcs).map_err(|e| declined(&e))?;
     let (moves, _) = natural_moves(&ising, &MoveSources::default()).map_err(|e| declined(&e))?;
     let nat = Greedy::new(ising.clone(), &moves, true).map_err(|e| declined(&e))?;
@@ -193,8 +203,10 @@ fn gadget_reads(
     let out =
         schedule_gadget(&nat, &repair, &starts, params.seed, work, cancel).map_err(
             |e| match e {
-                DescentError::Cancelled => Failure::Cancelled,
-                other => declined(&other),
+                DescentError::Cancelled => StreamKernelError::Cancelled,
+                other @ (DescentError::Length
+                | DescentError::Value { .. }
+                | DescentError::Empty) => declined(&other),
             },
         )?;
     let energy = |s: &[i8]| energy_milli(s, &graph.h, &graph.j, &graph.edges);
@@ -265,7 +277,7 @@ impl Sampler for GadgetRepairSampler {
         params: &SampleParams,
     ) -> Result<Vec<SamplerResult>, SampleError> {
         check_sample_size(graph.h.len(), graph.edges.len())?;
-        into_result(job_reads(graph, params, None, None, None))
+        job_reads(graph, params, None, None, None).map_err(StreamKernelError::into_sample_error)
     }
 
     fn accepts_warm_start() -> bool {
@@ -279,7 +291,8 @@ impl Sampler for GadgetRepairSampler {
         warm: &WarmStart,
     ) -> Result<Vec<SamplerResult>, SampleError> {
         check_sample_size(graph.h.len(), graph.edges.len())?;
-        into_result(job_reads(graph, params, Some(&warm.spins), None, None))
+        job_reads(graph, params, Some(&warm.spins), None, None)
+            .map_err(StreamKernelError::into_sample_error)
     }
 
     fn accepts_family_metadata() -> bool {
@@ -295,7 +308,8 @@ impl Sampler for GadgetRepairSampler {
     ) -> Result<Vec<SamplerResult>, SampleError> {
         check_sample_size(graph.h.len(), graph.edges.len())?;
         let starts = warm.map(|w| w.spins.as_slice());
-        into_result(job_reads(graph, params, starts, Some(family), None))
+        job_reads(graph, params, starts, Some(family), None)
+            .map_err(StreamKernelError::into_sample_error)
     }
 
     fn declaration() -> Declaration {
@@ -311,14 +325,11 @@ impl Sampler for GadgetRepairSampler {
     }
 
     fn declared_stream_width() -> u32 {
-        u32::try_from(crate::host_parallelism()).unwrap_or(u32::MAX)
+        crate::default_declared_stream_width()
     }
 
     fn apply_config(&self, backend_toml: &str) {
-        if let Err(e) = crate::apply_num_cpus(&self.num_cpus, backend_toml) {
-            tracing::error!(error = %e, "cpu num_cpus rejected");
-            crate::reject_num_cpus(e);
-        }
+        crate::apply_num_cpus_or_reject(&self.num_cpus, backend_toml);
     }
 
     /// Every job comes through here, because the sampler accepts warm starts
@@ -338,16 +349,11 @@ impl Sampler for GadgetRepairSampler {
                     .map_err(StreamKernelError::Reject)?;
                 let guard = Some((token, job.job.watermark));
                 let starts = job.warm_start.as_ref().map(|w| w.spins.as_slice());
-                job_reads(graph, params, starts, job.family.as_ref(), guard).map_err(|failure| {
-                    match failure {
-                        Failure::Rejected(error) => StreamKernelError::Reject(error),
-                        Failure::Cancelled => StreamKernelError::Cancelled,
-                    }
-                })
+                job_reads(graph, params, starts, job.family.as_ref(), guard)
             },
             jobs,
             out,
-            cancel,
+            &cancel,
         );
     }
 }

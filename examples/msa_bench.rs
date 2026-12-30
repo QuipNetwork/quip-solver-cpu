@@ -219,6 +219,7 @@ fn measure_case(case: Case, repeats: usize) -> Result<CaseResult, BenchError> {
         beta_range: Some(case.beta),
         seed: SEED,
         schedule: quip_solver_core::BetaSchedule::Geometric,
+        ..Default::default()
     };
 
     let warmup_sampler = SaSampler::new(SaVariant::MultiSpin);

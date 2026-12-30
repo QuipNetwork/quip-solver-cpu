@@ -57,6 +57,22 @@ const ROUTING: &[FamilyClaim] = &[FamilyClaim {
 }];
 
 /// The original alternating routing attack.
+///
+/// # Examples
+///
+/// ```
+/// use quip_solver_cpu::{IsingGraph, RoutingSampler, SampleParams};
+/// use quip_solver_core::{SampleError, Sampler};
+///
+/// # fn main() -> Result<(), SampleError> {
+/// let sampler = RoutingSampler::new();
+/// let graph = IsingGraph::new(vec![0.0, 0.0], vec![-1.0], vec![(0, 1)]);
+/// let params = SampleParams { num_reads: 2, num_sweeps: 16, seed: 1, ..Default::default() };
+/// let results = sampler.sample(&graph, &params)?;
+/// assert_eq!(results.len(), 2);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Default)]
 pub struct RoutingSampler {
     /// 0 means use host parallelism.
@@ -71,23 +87,13 @@ impl RoutingSampler {
     }
 }
 
-/// Why a job has no reads.
-enum Failure {
-    Rejected(SampleError),
-    Cancelled,
-}
-
-fn declined(detail: impl Into<String>) -> Failure {
-    Failure::Rejected(SampleError::Declined(detail.into()))
-}
-
 /// The family of a routing revision 1 job, if the job is one.
 fn routing_family(family: Option<&FamilyContext>) -> Option<&FamilyContext> {
     family.filter(|f| f.family_id() == ROUTING_V1.family_id && f.revision() == ROUTING_V1.revision)
 }
 
 /// The routing model of an instance of revision 1 that is the job graph.
-fn admit_instance(graph: &IsingGraph, instance: &Instance) -> Result<Routing, Failure> {
+fn admit_instance(graph: &IsingGraph, instance: &Instance) -> Result<Routing, StreamKernelError> {
     let fits = instance.node_ids().len() == graph.h.len()
         && instance.edges().len() == graph.edges.len()
         && instance
@@ -106,9 +112,11 @@ fn admit_instance(graph: &IsingGraph, instance: &Instance) -> Result<Routing, Fa
             .zip(&graph.j)
             .all(|(&m, &g)| coefficient_milli(g) == Some(i64::from(m)));
     if !fits {
-        return Err(declined("the instance does not match the job graph"));
+        return Err(StreamKernelError::declined(
+            "the instance does not match the job graph",
+        ));
     }
-    Routing::from_instance(instance).map_err(|e| declined(e.to_string()))
+    Routing::from_instance(instance).map_err(|e| StreamKernelError::declined(e.to_string()))
 }
 
 /// Solve the routing instance `instance` of revision 1 on `graph`, without a
@@ -123,7 +131,9 @@ pub fn solve_instance(
     instance: &Instance,
 ) -> Result<Vec<SamplerResult>, SampleError> {
     check_sample_size(graph.h.len(), graph.edges.len())?;
-    into_result(admit_instance(graph, instance).and_then(|model| reads(&model, graph, None)))
+    admit_instance(graph, instance)
+        .and_then(|model| reads(&model, graph, None))
+        .map_err(StreamKernelError::into_sample_error)
 }
 
 /// Run both start orders of one admitted job and return the final states,
@@ -132,7 +142,7 @@ fn reads(
     model: &Routing,
     graph: &IsingGraph,
     cancel: Guard<'_>,
-) -> Result<Vec<SamplerResult>, Failure> {
+) -> Result<Vec<SamplerResult>, StreamKernelError> {
     let started = Instant::now();
     let mut finals: Vec<SamplerResult> = Vec::with_capacity(2);
     let mut failures: Vec<String> = Vec::new();
@@ -157,8 +167,8 @@ fn reads(
                     energy_milli: energy,
                 });
             }
-            Err(RoutingError::Cancelled) => return Err(Failure::Cancelled),
-            Err(error) => {
+            Err(RoutingError::Cancelled) => return Err(StreamKernelError::Cancelled),
+            Err(error @ (RoutingError::Model(_) | RoutingError::NoPath)) => {
                 tracing::warn!(policy = POLICY, first, %error, "routing start order failed");
                 failures.push(format!("start order {first}: {error}"));
             }
@@ -177,7 +187,7 @@ fn reads(
         "routing job"
     );
     if finals.is_empty() {
-        return Err(declined(format!(
+        return Err(StreamKernelError::declined(format!(
             "no start order gave a final state: {}",
             failures.join("; ")
         )));
@@ -205,24 +215,13 @@ fn job_reads(
     params: &SampleParams,
     family: Option<&FamilyContext>,
     cancel: Guard<'_>,
-) -> Result<Vec<SamplerResult>, Failure> {
-    check_sample_size(graph.h.len(), graph.edges.len()).map_err(Failure::Rejected)?;
+) -> Result<Vec<SamplerResult>, StreamKernelError> {
+    check_sample_size(graph.h.len(), graph.edges.len()).map_err(StreamKernelError::Reject)?;
     let Some(family) = routing_family(family) else {
-        return sample_generic_sa(graph, params, cancel).map_err(|_| Failure::Cancelled);
+        return sample_generic_sa(graph, params, cancel).map_err(|_| StreamKernelError::Cancelled);
     };
     let model = admit_instance(graph, family.instance())?;
     reads(&model, graph, cancel)
-}
-
-fn into_result(
-    reads: Result<Vec<SamplerResult>, Failure>,
-) -> Result<Vec<SamplerResult>, SampleError> {
-    match reads {
-        Ok(reads) => Ok(reads),
-        Err(Failure::Rejected(error)) => Err(error),
-        // Without a token the run never reports a cancel.
-        Err(Failure::Cancelled) => Err(SampleError::Declined("cancelled".to_owned())),
-    }
 }
 
 impl Sampler for RoutingSampler {
@@ -232,7 +231,7 @@ impl Sampler for RoutingSampler {
         graph: &IsingGraph,
         params: &SampleParams,
     ) -> Result<Vec<SamplerResult>, SampleError> {
-        into_result(job_reads(graph, params, None, None))
+        job_reads(graph, params, None, None).map_err(StreamKernelError::into_sample_error)
     }
 
     fn accepts_family_metadata() -> bool {
@@ -246,7 +245,7 @@ impl Sampler for RoutingSampler {
         _warm: Option<&quip_solver_core::WarmStart>,
         family: &FamilyContext,
     ) -> Result<Vec<SamplerResult>, SampleError> {
-        into_result(job_reads(graph, params, Some(family), None))
+        job_reads(graph, params, Some(family), None).map_err(StreamKernelError::into_sample_error)
     }
 
     fn declaration() -> Declaration {
@@ -262,14 +261,11 @@ impl Sampler for RoutingSampler {
     }
 
     fn declared_stream_width() -> u32 {
-        u32::try_from(crate::host_parallelism()).unwrap_or(u32::MAX)
+        crate::default_declared_stream_width()
     }
 
     fn apply_config(&self, backend_toml: &str) {
-        if let Err(e) = crate::apply_num_cpus(&self.num_cpus, backend_toml) {
-            tracing::error!(error = %e, "cpu num_cpus rejected");
-            crate::reject_num_cpus(e);
-        }
+        crate::apply_num_cpus_or_reject(&self.num_cpus, backend_toml);
     }
 
     /// Every job comes through here, because the sampler accepts family
@@ -285,16 +281,11 @@ impl Sampler for RoutingSampler {
             || self.stream_width(),
             |job: &WarmStreamJob, token: &CancelToken| {
                 let guard = Some((token, job.job.watermark));
-                job_reads(&job.job.graph, &job.job.params, job.family.as_ref(), guard).map_err(
-                    |failure| match failure {
-                        Failure::Rejected(error) => StreamKernelError::Reject(error),
-                        Failure::Cancelled => StreamKernelError::Cancelled,
-                    },
-                )
+                job_reads(&job.job.graph, &job.job.params, job.family.as_ref(), guard)
             },
             jobs,
             out,
-            cancel,
+            &cancel,
         );
     }
 }

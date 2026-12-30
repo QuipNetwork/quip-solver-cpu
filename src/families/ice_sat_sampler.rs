@@ -19,14 +19,14 @@ use quip_solver_core::ising_generators::ice::twisted_dimer::local_gauges;
 use quip_solver_core::ising_generators::ice::TWISTED_DIMER_V1;
 use quip_solver_core::ising_generators::instance::Instance;
 use quip_solver_core::{
-    BackendIdentity, CancelToken, IsingGraph, SampleError, SampleParams, Sampler, SamplerResult,
-    StreamResult, WarmStart, WarmStreamJob,
+    BackendIdentity, BetaLadder, CancelToken, IsingGraph, SampleError, SampleParams, Sampler,
+    SamplerResult, StreamResult, WarmStart, WarmStreamJob,
 };
 
 use super::ice_sat::{decode, encode, strong_layer_holds, Kissat, RunError, Strong, Verdict};
 use super::otsuka_sampler::{parse_pairs, section, PAIRS_SECTION};
 use crate::sampler_core::{sample_ising, sample_ising_cancellable};
-use crate::{check_sample_size, run_job_pump, NumCpusError, StreamKernelError};
+use crate::{check_sample_size, run_job_pump, StreamKernelError};
 
 /// The stable id of this binary (FAM-60).
 pub const ICE_SAT_SOLVER_ID: &str = "quip-cpu-ice-sat/1";
@@ -95,6 +95,22 @@ fn configured_kissat(config: &IceSatConfig) -> Result<Kissat, String> {
 }
 
 /// The CPU sampler behind `quip-cpu-ice-sat`.
+///
+/// # Examples
+///
+/// ```
+/// use quip_solver_cpu::{IceSatSampler, IsingGraph, SampleParams};
+/// use quip_solver_core::{SampleError, Sampler};
+///
+/// # fn main() -> Result<(), SampleError> {
+/// let sampler = IceSatSampler::new(None, None);
+/// let graph = IsingGraph::new(vec![0.0, 0.0], vec![-1.0], vec![(0, 1)]);
+/// let params = SampleParams { num_reads: 2, num_sweeps: 16, seed: 1, ..Default::default() };
+/// let results = sampler.sample(&graph, &params)?;
+/// assert_eq!(results.len(), 2);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Default)]
 pub struct IceSatSampler {
     /// 0 means use host parallelism.
@@ -102,15 +118,10 @@ pub struct IceSatSampler {
     /// The command-line solver settings. The `backend_toml` keys override them.
     defaults: (Option<PathBuf>, Option<u64>),
     /// The configured solver, or `None` when no usable one is named.
+    /// Wrapped in `Arc<RwLock<_>>` because `Sampler::apply_config` updates the
+    /// configured binary through `&self` and `'static` stream worker closures
+    /// share the live cell across threads.
     kissat: Arc<RwLock<Option<Kissat>>>,
-}
-
-/// Why a family job has no witness.
-enum Failure {
-    /// The job is declined with this detail.
-    Declined(String),
-    /// The cancel token fired.
-    Cancelled,
 }
 
 /// The strong layer of a validated twisted-ice-dimer instance: its tiles and
@@ -212,10 +223,10 @@ fn witnesses(
     params: &SampleParams,
     family: &FamilyContext,
     cancel: Option<(&CancelToken, Option<u64>)>,
-) -> Result<Vec<SamplerResult>, Failure> {
+) -> Result<Vec<SamplerResult>, StreamKernelError> {
     let decline = |detail: String| {
         tracing::warn!(detail, "ice-sat declines the job");
-        Failure::Declined(detail)
+        StreamKernelError::declined(detail)
     };
     let kissat = kissat.ok_or_else(|| {
         decline("no usable Kissat executable is configured (backend_toml key `kissat`)".into())
@@ -228,16 +239,18 @@ fn witnesses(
         decline("the instance metadata has no readable tiles, gauges, or pairs".into())
     })?;
     reads(&kissat, &layer.strong(), graph, params, cancel).map_err(|failure| match failure {
-        Failure::Declined(detail) => decline(detail),
-        Failure::Cancelled => Failure::Cancelled,
+        StreamKernelError::Reject(SampleError::Declined(detail)) => decline(detail),
+        other @ (StreamKernelError::Cancelled | StreamKernelError::Reject(_)) => other,
     })
 }
 
 /// Why one read gave no checked witness.
-fn read_failure(error: RunError) -> Failure {
+fn read_failure(error: RunError) -> StreamKernelError {
     match error {
-        RunError::Cancelled => Failure::Cancelled,
-        other => Failure::Declined(other.to_string()),
+        RunError::Cancelled => StreamKernelError::Cancelled,
+        other @ (RunError::Spawn(_) | RunError::TimedOut | RunError::Malformed(_)) => {
+            StreamKernelError::declined(other.to_string())
+        }
     }
 }
 
@@ -251,7 +264,7 @@ fn reads(
     graph: &IsingGraph,
     params: &SampleParams,
     cancel: Option<(&CancelToken, Option<u64>)>,
-) -> Result<Vec<SamplerResult>, Failure> {
+) -> Result<Vec<SamplerResult>, StreamKernelError> {
     let encoding = encode(strong);
     let mut found = Vec::with_capacity(params.num_reads);
     for read in 0..params.num_reads {
@@ -260,13 +273,14 @@ fn reads(
             let values = match run.verdict {
                 Verdict::Sat(values) => values,
                 Verdict::Unsat => {
-                    return Err(Failure::Declined(
-                        "the SAT solver reports the strong layer unsatisfiable (not a checked proof)"
-                            .into(),
+                    return Err(StreamKernelError::declined(
+                        "the SAT solver reports the strong layer unsatisfiable (not a checked proof)",
                     ))
                 }
                 Verdict::Unknown => {
-                    return Err(Failure::Declined("the SAT solver stopped without an answer".into()))
+                    return Err(StreamKernelError::declined(
+                        "the SAT solver stopped without an answer",
+                    ))
                 }
             };
             let spins = decode(&encoding, &values, graph.h.len());
@@ -288,18 +302,18 @@ fn reads(
                     energy_milli: energy,
                 })
             } else {
-                Err(Failure::Declined("the SAT witness fails the strong-layer check".into()))
+                Err(StreamKernelError::declined(
+                    "the SAT witness fails the strong-layer check",
+                ))
             }
         });
         match outcome {
             Ok(result) => found.push(result),
-            Err(Failure::Cancelled) => return Err(Failure::Cancelled),
-            Err(Failure::Declined(detail)) if found.is_empty() => {
-                return Err(Failure::Declined(detail))
-            }
-            Err(Failure::Declined(detail)) => {
+            Err(StreamKernelError::Cancelled) => return Err(StreamKernelError::Cancelled),
+            Err(err @ StreamKernelError::Reject(_)) if found.is_empty() => return Err(err),
+            Err(StreamKernelError::Reject(error)) => {
                 tracing::warn!(
-                    detail,
+                    detail = %error,
                     kept = found.len(),
                     "ice-sat stops after a failed read"
                 );
@@ -321,6 +335,10 @@ impl Sampler for IceSatSampler {
         Ok(sample_ising(graph, params, crate::Algorithm::Sa))
     }
 
+    fn beta_ladder(&self, graph: &IsingGraph, params: &SampleParams) -> Option<BetaLadder> {
+        Some(crate::kernel_common::beta_ladder(graph, params))
+    }
+
     fn accepts_family_metadata() -> bool {
         true
     }
@@ -335,11 +353,8 @@ impl Sampler for IceSatSampler {
         if !is_twisted_dimer(family) {
             return self.sample(graph, params);
         }
-        witnesses(self.kissat(), graph, params, family, None).map_err(|failure| match failure {
-            Failure::Declined(detail) => SampleError::Declined(detail),
-            // Without a token the run never reports a cancel.
-            Failure::Cancelled => SampleError::Declined("cancelled".into()),
-        })
+        witnesses(self.kissat(), graph, params, family, None)
+            .map_err(StreamKernelError::into_sample_error)
     }
 
     fn declaration() -> Declaration {
@@ -355,27 +370,16 @@ impl Sampler for IceSatSampler {
     }
 
     fn declared_stream_width() -> u32 {
-        u32::try_from(crate::host_parallelism()).unwrap_or(u32::MAX)
+        crate::default_declared_stream_width()
     }
 
     fn apply_config(&self, backend_toml: &str) {
-        let config: IceSatConfig = if backend_toml.trim().is_empty() {
-            IceSatConfig::default()
-        } else {
-            match toml::from_str(backend_toml) {
-                Ok(config) => config,
-                Err(_) => crate::reject_num_cpus(NumCpusError::InvalidToml),
-            }
-        };
-        crate::warn_cpu_unknown_fields(config.unknown.keys());
-        match crate::check_num_cpus(config.num_cpus) {
-            Ok(Some(requested)) => crate::store_num_cpus(&self.num_cpus, requested),
-            Ok(None) => {}
-            Err(e) => {
-                tracing::error!(error = %e, "cpu num_cpus rejected");
-                crate::reject_num_cpus(e);
-            }
-        }
+        let config: IceSatConfig = crate::cpu_config::parse_family_toml(
+            backend_toml,
+            &self.num_cpus,
+            |config: &IceSatConfig| config.num_cpus,
+            |config| &config.unknown,
+        );
         self.configure(&config);
     }
 
@@ -394,14 +398,7 @@ impl Sampler for IceSatSampler {
                 let (graph, params) = (&job.job.graph, &job.job.params);
                 let guard = Some((token, job.job.watermark));
                 if let Some(family) = job.family.as_ref().filter(|f| is_twisted_dimer(f)) {
-                    return witnesses(current(&cell), graph, params, family, guard).map_err(
-                        |failure| match failure {
-                            Failure::Declined(detail) => {
-                                StreamKernelError::Reject(SampleError::Declined(detail))
-                            }
-                            Failure::Cancelled => StreamKernelError::Cancelled,
-                        },
-                    );
+                    return witnesses(current(&cell), graph, params, family, guard);
                 }
                 check_sample_size(graph.h.len(), graph.edges.len())
                     .map_err(StreamKernelError::Reject)?;
@@ -410,18 +407,19 @@ impl Sampler for IceSatSampler {
             },
             jobs,
             out,
-            cancel,
+            &cancel,
         );
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{configured_kissat, reads, Failure, IceSatConfig, Layer, TWISTED_DIMER_V1};
+    use super::{configured_kissat, reads, IceSatConfig, Layer, TWISTED_DIMER_V1};
     use crate::families::ice_sat::{Kissat, Strong};
+    use crate::StreamKernelError;
     use quip_solver_conformance::families::{export_instances, reference_revision};
     use quip_solver_core::ising_generators::family::BaseTopology;
-    use quip_solver_core::{IsingGraph, SampleParams};
+    use quip_solver_core::{IsingGraph, SampleError, SampleParams};
     use std::collections::HashMap;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
@@ -542,27 +540,32 @@ mod tests {
         let kissat = Kissat::new(FAKES.join("unsat"), Duration::from_secs(5));
         let (graph, params) = two_spins();
         let failure = reads(&kissat, &ONE_PAIR, &graph, &params, None).err();
-        assert!(
-            matches!(&failure, Some(Failure::Declined(detail)) if detail.contains("unsatisfiable"))
-        );
+        assert!(matches!(
+            &failure,
+            Some(StreamKernelError::Reject(SampleError::Declined(detail)))
+                if detail.contains("unsatisfiable")
+        ));
     }
 
     #[test]
     fn a_missing_or_unusable_kissat_is_reported() {
-        assert!(configured_kissat(&config(None, None)).is_err());
-        assert!(
-            configured_kissat(&config(Some("kissat"), None)).is_err(),
-            "relative"
-        );
-        assert!(configured_kissat(&config(Some("/nonexistent/kissat"), None)).is_err());
-        assert!(
-            configured_kissat(&config(Some("/etc/hostname"), None)).is_err(),
-            "not executable"
-        );
-        assert!(
-            configured_kissat(&config(Some("/bin/sh"), Some(0))).is_err(),
-            "zero timeout"
-        );
-        assert!(configured_kissat(&config(Some("/bin/sh"), Some(5))).is_ok());
+        let err = configured_kissat(&config(None, None))
+            .expect_err("missing kissat path must be rejected");
+        assert!(err.contains("no `kissat`"), "unexpected error: {err}");
+        let err = configured_kissat(&config(Some("kissat"), None))
+            .expect_err("relative kissat path must be rejected");
+        assert!(err.contains("absolute"), "unexpected error: {err}");
+        let err = configured_kissat(&config(Some("/nonexistent/kissat"), None))
+            .expect_err("nonexistent kissat path must be rejected");
+        assert!(err.contains("not an executable"), "unexpected error: {err}");
+        let err = configured_kissat(&config(Some("/etc/hostname"), None))
+            .expect_err("non-executable file must be rejected");
+        assert!(err.contains("not an executable"), "unexpected error: {err}");
+        let err = configured_kissat(&config(Some("/bin/sh"), Some(0)))
+            .expect_err("zero timeout must be rejected");
+        assert!(err.contains("positive"), "unexpected error: {err}");
+        let kissat = configured_kissat(&config(Some("/bin/sh"), Some(5)))
+            .expect("valid executable with positive timeout must succeed");
+        assert_eq!(kissat.path(), std::path::Path::new("/bin/sh"));
     }
 }

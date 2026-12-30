@@ -20,8 +20,8 @@
 use quip_protocol::scoring::{energy_milli, ENERGY_MILLI_NON_FINITE};
 use quip_solver_core::adapt::AdaptBounds;
 use quip_solver_core::{
-    Algorithm, BackendIdentity, CancelToken, IsingGraph, SampleError, SampleParams, Sampler,
-    SamplerResult, StreamJob, StreamResult,
+    Algorithm, BackendIdentity, BetaLadder, CancelToken, IsingGraph, SampleError, SampleParams,
+    Sampler, SamplerResult, StreamJob, StreamResult,
 };
 use rand::rngs::SmallRng;
 use rand::SeedableRng;
@@ -29,12 +29,13 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use crate::coloring::Coloring;
+use crate::kernel_common::SampleCancelled;
+use crate::kernel_common::{
+    build_beta_schedule, build_seeded_beta_schedule, effective_sweeps_per_beta, CpuGraph,
+};
 use crate::sa_int::{anneal_from, sweep_draws, threshold_draws, threshold_table_fits, IntGraph};
 use crate::sa_msc::{anneal_words, bond_counts, MscState, LANES};
-use crate::sampler_core::{
-    build_beta_schedule, build_seeded_beta_schedule, effective_sweeps_per_beta,
-    sample_ising_cancellable, CpuGraph, SampleCancelled,
-};
+use crate::sampler_core::sample_ising_cancellable;
 use crate::{run_stream_pump, CPU_ADAPT, DEFAULT_MAX_EDGES, DEFAULT_MAX_NODES};
 
 /// Backend identity for `quip-cpu-fsa` (tabulated-threshold annealing).
@@ -175,7 +176,7 @@ pub enum SaVariant {
 /// One immutable Welsh-Powell colouring, keyed by topology not by weights.
 ///
 /// Fields and coupling values are omitted: `Coloring::new` walks every
-/// topology edge, including zero couplings, through `CpuGraph::from_base`.
+/// topology edge, including zero couplings, through `CpuGraph::from`.
 #[derive(Debug)]
 struct CachedColoring {
     nodes: usize,
@@ -336,7 +337,7 @@ fn cached_coloring(
     let entry = Arc::new(CachedColoring {
         nodes,
         edges: graph.edges.clone(),
-        colors: Coloring::new(&CpuGraph::from_base(graph)),
+        colors: Coloring::new(&CpuGraph::from(graph)),
     });
     let previous = {
         let mut guard = lock_cached_coloring(cache);
@@ -416,7 +417,7 @@ fn anneal_int(
                     &hit.colors
                 }
                 None => {
-                    fresh = Coloring::new(&CpuGraph::from_base(graph));
+                    fresh = Coloring::new(&CpuGraph::from(graph));
                     &fresh
                 }
             };
@@ -438,7 +439,7 @@ fn anneal_int(
                 let mut rng = read_rng(params.seed, read);
                 // Drawn even for a seeded read, so the sweep draws that follow
                 // come from the same point in the stream as a cold read's.
-                let mut spins = crate::sampler_core::random_spins(int.num_nodes(), &mut rng);
+                let mut spins = crate::kernel_common::random_spins(int.num_nodes(), &mut rng);
                 if let Some(seed) = seeds.get(read) {
                     spins.clone_from(seed);
                 }
@@ -517,18 +518,14 @@ pub(crate) fn sample_unit_packed(
         None => build_beta_schedule(graph, params),
     };
     let seeds: &[Vec<i8>] = start.map_or(&[], |s| &s.spins[..s.spins.len().min(num_reads)]);
-    let colors = Coloring::new(&CpuGraph::from_base(graph));
+    let colors = Coloring::new(&CpuGraph::from(graph));
     let results = anneal_packed(int, counts, &colors, &betas, params, seeds, graph, cancel)?;
     Ok((results, betas))
 }
 
 /// Per-read random stream, seeded the same way `cpu-sa` seeds its reads.
 pub(crate) fn read_rng(base: u64, read_idx: usize) -> SmallRng {
-    SmallRng::seed_from_u64(
-        base.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .wrapping_add(read_idx as u64)
-            .wrapping_add(1),
-    )
+    SmallRng::seed_from_u64(crate::kernel_common::read_seed(base, read_idx))
 }
 
 pub(crate) fn score(spins: &[i8], graph: &IsingGraph) -> SamplerResult {
@@ -645,6 +642,10 @@ impl Sampler for SaSampler {
         .unwrap_or_default())
     }
 
+    fn beta_ladder(&self, graph: &IsingGraph, params: &SampleParams) -> Option<BetaLadder> {
+        Some(crate::kernel_common::beta_ladder(graph, params))
+    }
+
     /// One model per core, the same shape as `CpuSampler::stream_width`.
     ///
     /// `num_cpus` from `Configure.backend_toml` replaces host parallelism here,
@@ -655,14 +656,11 @@ impl Sampler for SaSampler {
     }
 
     fn declared_stream_width() -> u32 {
-        u32::try_from(crate::host_parallelism()).unwrap_or(u32::MAX)
+        crate::default_declared_stream_width()
     }
 
     fn apply_config(&self, backend_toml: &str) {
-        if let Err(e) = crate::apply_num_cpus(&self.num_cpus, backend_toml) {
-            tracing::error!(error = %e, "cpu num_cpus rejected");
-            crate::reject_num_cpus(e);
-        }
+        crate::apply_num_cpus_or_reject(&self.num_cpus, backend_toml);
     }
 
     fn sample_stream(
@@ -688,7 +686,7 @@ impl Sampler for SaSampler {
             },
             jobs,
             out,
-            cancel,
+            &cancel,
         );
     }
 }
@@ -895,12 +893,13 @@ mod tests {
                 beta_range: Some((0.05, 4.0)),
                 seed: 7,
                 schedule: quip_solver_core::BetaSchedule::Geometric,
+                ..Default::default()
             };
 
             let t_setup = Instant::now();
             let int = IntGraph::from_base(&graph).expect("qualifies");
             let counts = bond_counts(&int).expect("degree within bounds");
-            let colors = Coloring::new(&CpuGraph::from_base(&graph));
+            let colors = Coloring::new(&CpuGraph::from(&graph));
             let betas = build_beta_schedule(&graph, &params);
             let setup_ns = t_setup.elapsed().as_nanos();
 
@@ -1165,6 +1164,7 @@ mod tests {
             beta_range: Some((0.05, 0.15)),
             seed: 19,
             schedule: quip_solver_core::BetaSchedule::Geometric,
+            ..Default::default()
         };
         let int = IntGraph::from_base(&graph).expect("unit graph");
         let mut rng = SmallRng::seed_from_u64(19 ^ 0x5341_5F54_424C_4531);
@@ -1611,7 +1611,10 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::panic)]
+    #[expect(
+        clippy::panic,
+        reason = "deliberately panics on a worker thread to poison the coloring cache mutex"
+    )]
     fn poisoned_coloring_lock_recovers_for_later_samples() {
         let s = SaSampler::new(SaVariant::MultiSpin);
         let graph = IsingGraph::new(vec![0.0; 3], vec![1.0], vec![(0, 1)]);
@@ -1628,7 +1631,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(clippy::panic)]
     async fn cached_sample_stream_matches_uncached_reference() {
         use quip_solver_core::StreamOutcome;
         use std::time::Duration;
@@ -1664,12 +1666,11 @@ mod tests {
             .await
             .expect("timeout waiting for StreamResult")
             .expect("output channel closed without a result");
-        let results = match got.outcome {
-            StreamOutcome::Completed(result) => result.expect("stream job should succeed"),
-            StreamOutcome::Cancelled => {
-                panic!("expected Completed outcome, got Cancelled")
-            }
+        let StreamOutcome::Completed(result) = got.outcome else {
+            assert_eq!("Cancelled", "Completed");
+            return;
         };
+        let results = result.expect("stream job should succeed");
         assert_eq!(result_spins(&results), result_spins(&expect));
         assert!(cached_entry(&probe).is_some(), "stream fills the cache");
 

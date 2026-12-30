@@ -27,8 +27,7 @@ use quip_solver_core::{
 use super::greedy::{natural_moves, DescentError, Greedy, MoveSources};
 use super::pair_worm::{schedule_pw, PairWorm, PwReport, TileCounts, Work};
 use super::sampler::{
-    greedy_reads, instance_structure, into_result, job_ising, job_structure, random_states,
-    Failure, Structure,
+    greedy_reads, instance_structure, job_ising, job_structure, random_states, Structure,
 };
 use crate::{check_sample_size, run_job_pump, StreamKernelError};
 
@@ -58,6 +57,22 @@ const ACCEPTED: &[FamilyClaim] = &[FamilyClaim {
 }];
 
 /// The pair-worm postprocess, with the greedy descent for other jobs.
+///
+/// # Examples
+///
+/// ```
+/// use quip_solver_cpu::{IsingGraph, PairWormSampler, SampleParams};
+/// use quip_solver_core::{SampleError, Sampler};
+///
+/// # fn main() -> Result<(), SampleError> {
+/// let sampler = PairWormSampler::new();
+/// let graph = IsingGraph::new(vec![0.0, 0.0], vec![-1.0], vec![(0, 1)]);
+/// let params = SampleParams { num_reads: 2, seed: 1, ..Default::default() };
+/// let results = sampler.sample(&graph, &params)?;
+/// assert_eq!(results.len(), 2);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Default)]
 pub struct PairWormSampler {
     /// 0 means use host parallelism.
@@ -87,7 +102,7 @@ fn job_reads(
     starts: Option<&[Vec<i8>]>,
     family: Option<&FamilyContext>,
     cancel: Option<(&CancelToken, Option<u64>)>,
-) -> Result<Vec<SamplerResult>, Failure> {
+) -> Result<Vec<SamplerResult>, StreamKernelError> {
     let selected = family
         .filter(|f| is_selected(f))
         .and_then(|f| instance_structure(graph, f.instance()));
@@ -104,10 +119,9 @@ fn pw_reads(
     starts: Option<&[Vec<i8>]>,
     structure: &Structure,
     cancel: Option<(&CancelToken, Option<u64>)>,
-) -> Result<Vec<SamplerResult>, Failure> {
-    let declined =
-        |e: &dyn std::fmt::Display| Failure::Rejected(SampleError::Declined(e.to_string()));
-    let ising = job_ising(graph).map_err(Failure::Rejected)?;
+) -> Result<Vec<SamplerResult>, StreamKernelError> {
+    let declined = |e: &dyn std::fmt::Display| StreamKernelError::declined(e.to_string());
+    let ising = job_ising(graph).map_err(StreamKernelError::Reject)?;
     // The pair metadata is checked before any state is touched.
     let pw = PairWorm::new(&ising, &structure.tiles, &structure.pairs).map_err(|e| declined(&e))?;
     let sources = MoveSources {
@@ -130,8 +144,10 @@ fn pw_reads(
     };
     let out = schedule_pw(&greedy, &pw, &starts, params.seed, Work::Budget, cancel).map_err(
         |e| match e {
-            DescentError::Cancelled => Failure::Cancelled,
-            other => declined(&other),
+            DescentError::Cancelled => StreamKernelError::Cancelled,
+            other @ (DescentError::Length | DescentError::Value { .. } | DescentError::Empty) => {
+                declined(&other)
+            }
         },
     )?;
     let energy = |s: &[i8]| energy_milli(s, &graph.h, &graph.j, &graph.edges);
@@ -177,7 +193,7 @@ impl Sampler for PairWormSampler {
         params: &SampleParams,
     ) -> Result<Vec<SamplerResult>, SampleError> {
         check_sample_size(graph.h.len(), graph.edges.len())?;
-        into_result(job_reads(graph, params, None, None, None))
+        job_reads(graph, params, None, None, None).map_err(StreamKernelError::into_sample_error)
     }
 
     fn accepts_warm_start() -> bool {
@@ -191,7 +207,8 @@ impl Sampler for PairWormSampler {
         warm: &WarmStart,
     ) -> Result<Vec<SamplerResult>, SampleError> {
         check_sample_size(graph.h.len(), graph.edges.len())?;
-        into_result(job_reads(graph, params, Some(&warm.spins), None, None))
+        job_reads(graph, params, Some(&warm.spins), None, None)
+            .map_err(StreamKernelError::into_sample_error)
     }
 
     fn accepts_family_metadata() -> bool {
@@ -207,7 +224,8 @@ impl Sampler for PairWormSampler {
     ) -> Result<Vec<SamplerResult>, SampleError> {
         check_sample_size(graph.h.len(), graph.edges.len())?;
         let starts = warm.map(|w| w.spins.as_slice());
-        into_result(job_reads(graph, params, starts, Some(family), None))
+        job_reads(graph, params, starts, Some(family), None)
+            .map_err(StreamKernelError::into_sample_error)
     }
 
     fn declaration() -> Declaration {
@@ -223,14 +241,11 @@ impl Sampler for PairWormSampler {
     }
 
     fn declared_stream_width() -> u32 {
-        u32::try_from(crate::host_parallelism()).unwrap_or(u32::MAX)
+        crate::default_declared_stream_width()
     }
 
     fn apply_config(&self, backend_toml: &str) {
-        if let Err(e) = crate::apply_num_cpus(&self.num_cpus, backend_toml) {
-            tracing::error!(error = %e, "cpu num_cpus rejected");
-            crate::reject_num_cpus(e);
-        }
+        crate::apply_num_cpus_or_reject(&self.num_cpus, backend_toml);
     }
 
     /// Every job comes through here, because the sampler accepts warm starts
@@ -250,16 +265,11 @@ impl Sampler for PairWormSampler {
                     .map_err(StreamKernelError::Reject)?;
                 let guard = Some((token, job.job.watermark));
                 let starts = job.warm_start.as_ref().map(|w| w.spins.as_slice());
-                job_reads(graph, params, starts, job.family.as_ref(), guard).map_err(|failure| {
-                    match failure {
-                        Failure::Rejected(error) => StreamKernelError::Reject(error),
-                        Failure::Cancelled => StreamKernelError::Cancelled,
-                    }
-                })
+                job_reads(graph, params, starts, job.family.as_ref(), guard)
             },
             jobs,
             out,
-            cancel,
+            &cancel,
         );
     }
 }
@@ -268,7 +278,8 @@ impl Sampler for PairWormSampler {
 mod tests {
     use super::{pw_reads, PairWormSampler, SELECTED};
     use crate::postprocess::pair_worm::PW_BUDGET_SECONDS;
-    use crate::postprocess::sampler::{instance_structure, Failure};
+    use crate::postprocess::sampler::instance_structure;
+    use crate::StreamKernelError;
     use quip_solver_conformance::families::{export_instances, reference_revision};
     use quip_solver_core::families::FamilyTable;
     use quip_solver_core::ising_generators::family::BaseTopology;
@@ -378,7 +389,7 @@ mod tests {
         structure.pairs.push((a, d));
         assert!(matches!(
             pw_reads(&graph, &params(1, 0), None, &structure, None),
-            Err(Failure::Rejected(SampleError::Declined(_)))
+            Err(StreamKernelError::Reject(SampleError::Declined(_)))
         ));
     }
 

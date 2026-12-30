@@ -280,7 +280,7 @@ fn arc(tail: u32, head: u32, x1: u32, c0: u32, c1: u32) -> ArcMap {
 #[test]
 fn a_malformed_chain_or_commodity_mapping_fails_with_the_reason() {
     let good = [arc(0, 1, 0, 1, 2), arc(1, 2, 3, 4, 5)];
-    assert!(Structure::extract(6, &good).is_ok());
+    let _ = Structure::extract(6, &good).expect("valid arc map extracts cleanly");
     let cases: Vec<(Vec<ArcMap>, usize, GadgetError)> = vec![
         (vec![], 0, GadgetError::NoArcs),
         (

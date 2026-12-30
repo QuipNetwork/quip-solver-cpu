@@ -8,8 +8,8 @@
 
 use quip_solver_core::adapt::AdaptBounds;
 use quip_solver_core::{
-    BackendIdentity, CancelToken, IsingGraph, SampleError, SampleParams, Sampler, SamplerResult,
-    StreamJob, StreamResult,
+    BackendIdentity, BetaLadder, CancelToken, IsingGraph, SampleError, SampleParams, Sampler,
+    SamplerResult, StreamJob, StreamResult,
 };
 
 use crate::mps::{sample_ising_mps, MpsConfig};
@@ -115,17 +115,21 @@ impl Sampler for MpsSampler {
         Ok(sample_ising_mps(graph, params, &self.cfg))
     }
 
+    fn beta_ladder(&self, graph: &IsingGraph, params: &SampleParams) -> Option<BetaLadder> {
+        Some(crate::mps::schedule::beta_ladder(graph, params))
+    }
+
     /// One model per core, matching the other CPU backends. A single model's
     /// reads share the annealed state, so they are cheap and stay sequential.
     fn stream_width(&self) -> usize {
-        std::thread::available_parallelism().map_or(1, |n| n.get())
+        crate::host_parallelism()
     }
 
     /// Host parallelism, exactly what [`Self::stream_width`] reports: no
     /// device, no config knob, so the declared and live answers never
     /// disagree.
     fn declared_stream_width() -> u32 {
-        u32::try_from(crate::host_parallelism()).unwrap_or(u32::MAX)
+        crate::default_declared_stream_width()
     }
 
     fn sample_stream(
@@ -140,7 +144,7 @@ impl Sampler for MpsSampler {
             move |graph, params, _, _| Ok(sample_ising_mps(graph, params, &cfg)),
             jobs,
             out,
-            cancel,
+            &cancel,
         );
     }
 }

@@ -16,7 +16,7 @@
 //! `Δ = -2 s_i (h_i + Σ_j J_ij s_j)`. The neighbour sum is accumulated per
 //! lane by adding `J_ij` with its sign bit flipped where the neighbour's lane
 //! bit is set (bit set means `s = -1`). Multiplying by `±1` is exact, so this
-//! matches a from-scratch [`crate::sampler_core::effective_field`]
+//! matches a from-scratch [`crate::kernel_common::effective_field`]
 //! recomputation for the same CSR neighbour order. The scalar hot loop instead
 //! reads an incrementally updated field cache, which can drift from that
 //! recomputation due to IEEE rounding.
@@ -56,11 +56,11 @@ use rand::{Rng, SeedableRng};
 use std::mem::size_of;
 
 use crate::coloring::Coloring;
-use crate::sa_msc::{MscState, LANES};
-use crate::sa_sampler::{read_rng, SeededStart};
-use crate::sampler_core::{
+use crate::kernel_common::{
     build_beta_schedule, build_seeded_beta_schedule, effective_sweeps_per_beta, CpuGraph,
 };
+use crate::sa_msc::{MscState, LANES};
+use crate::sa_sampler::{read_rng, SeededStart};
 use crate::{DEFAULT_MAX_EDGES, DEFAULT_MAX_NODES};
 
 /// Most reads one call may ask for.
@@ -217,11 +217,9 @@ fn workspace_bytes(nodes: usize, edges: usize, reads: usize, words: usize) -> Op
         .checked_add(reads.checked_mul(8)?)?;
     let coloring = nodes.checked_mul(8)?;
     let streams = words.checked_mul(size_of::<SmallRng>())?;
-    csr.checked_add(packed)?
-        .checked_add(output)?
-        .checked_add(coloring)?
-        .checked_add(streams)?
-        .checked_add(LANES * 8)
+    [csr, packed, output, coloring, streams, LANES * 8]
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)
 }
 
 pub(crate) fn check_workspace(
@@ -237,6 +235,77 @@ pub(crate) fn check_workspace(
         });
     }
     Ok(needed)
+}
+
+fn check_coefficients(graph: &IsingGraph) -> Result<(), FloatMsaError> {
+    let mut sum = 0.0f64;
+    for (i, &h) in graph.h.iter().enumerate() {
+        check_coefficient("h", i, h)?;
+        sum += h.abs();
+    }
+    for (k, &j) in graph.j.iter().enumerate() {
+        check_coefficient("J", k, j)?;
+        sum += j.abs();
+    }
+    if sum > MAX_COEFFICIENT_SUM {
+        return invalid(format!(
+            "sum |h| + sum |J| = {sum} exceeds the cap of {MAX_COEFFICIENT_SUM}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_edges(graph: &IsingGraph, nodes: usize) -> Result<(), FloatMsaError> {
+    let mut pairs = Vec::with_capacity(graph.edges.len());
+    for (k, &(u, v)) in graph.edges.iter().enumerate() {
+        if u >= nodes || v >= nodes {
+            return invalid(format!("edge {k} has an endpoint outside 0..{nodes}"));
+        }
+        if u == v {
+            return invalid(format!("edge {k} is a self-loop on node {u}"));
+        }
+        pairs.push((u.min(v), u.max(v)));
+    }
+    pairs.sort_unstable();
+    for w in pairs.windows(2) {
+        if w[0] == w[1] {
+            let (u, v) = w[0];
+            return invalid(format!("edge ({u}, {v}) is repeated"));
+        }
+    }
+    Ok(())
+}
+
+fn check_beta_range(hot: f64, cold: f64) -> Result<(), FloatMsaError> {
+    check_beta("hot", hot)?;
+    check_beta("cold", cold)?;
+    if hot > cold {
+        return invalid(format!(
+            "beta_range runs backwards: hot {hot} is above cold {cold}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_start(s: SeededStart<'_>, reads: usize, nodes: usize) -> Result<(), FloatMsaError> {
+    if let Some(beta) = s.start_beta {
+        check_beta("start", beta)?;
+    }
+    if s.spins.len() > reads {
+        return invalid(format!("{} seeds for {reads} reads", s.spins.len()));
+    }
+    for (i, state) in s.spins.iter().enumerate() {
+        if state.len() != nodes {
+            return invalid(format!(
+                "seed {i} has {} spins; the problem has {nodes} nodes",
+                state.len()
+            ));
+        }
+        if state.iter().any(|&v| v != 1 && v != -1) {
+            return invalid(format!("seed {i} holds a value other than -1 or +1"));
+        }
+    }
+    Ok(())
 }
 
 fn validate(
@@ -255,68 +324,15 @@ fn validate(
         return invalid(format!("num_reads must be in 1..={MAX_READS}; got {reads}"));
     }
     let needed = check_workspace(nodes, edges, reads)?;
-
-    let mut sum = 0.0f64;
-    for (i, &h) in graph.h.iter().enumerate() {
-        check_coefficient("h", i, h)?;
-        sum += h.abs();
-    }
-    for (k, &j) in graph.j.iter().enumerate() {
-        check_coefficient("J", k, j)?;
-        sum += j.abs();
-    }
-    if sum > MAX_COEFFICIENT_SUM {
-        return invalid(format!(
-            "sum |h| + sum |J| = {sum} exceeds the cap of {MAX_COEFFICIENT_SUM}"
-        ));
-    }
-
-    let mut pairs = Vec::with_capacity(edges);
-    for (k, &(u, v)) in graph.edges.iter().enumerate() {
-        if u >= nodes || v >= nodes {
-            return invalid(format!("edge {k} has an endpoint outside 0..{nodes}"));
-        }
-        if u == v {
-            return invalid(format!("edge {k} is a self-loop on node {u}"));
-        }
-        pairs.push((u.min(v), u.max(v)));
-    }
-    pairs.sort_unstable();
-    for w in pairs.windows(2) {
-        if w[0] == w[1] {
-            let (u, v) = w[0];
-            return invalid(format!("edge ({u}, {v}) is repeated"));
-        }
-    }
+    check_coefficients(graph)?;
+    check_edges(graph, nodes)?;
 
     let (hot, cold) = params
         .beta_range
         .unwrap_or_else(|| default_ising_beta_range(graph));
-    check_beta("hot", hot)?;
-    check_beta("cold", cold)?;
-    if hot > cold {
-        return invalid(format!(
-            "beta_range runs backwards: hot {hot} is above cold {cold}"
-        ));
-    }
+    check_beta_range(hot, cold)?;
     if let Some(s) = start {
-        if let Some(beta) = s.start_beta {
-            check_beta("start", beta)?;
-        }
-        if s.spins.len() > reads {
-            return invalid(format!("{} seeds for {reads} reads", s.spins.len()));
-        }
-        for (i, state) in s.spins.iter().enumerate() {
-            if state.len() != nodes {
-                return invalid(format!(
-                    "seed {i} has {} spins; the problem has {nodes} nodes",
-                    state.len()
-                ));
-            }
-            if state.iter().any(|&v| v != 1 && v != -1) {
-                return invalid(format!("seed {i} holds a value other than -1 or +1"));
-            }
-        }
+        check_start(s, reads, nodes)?;
     }
 
     let words = reads.div_ceil(LANES);
@@ -367,7 +383,7 @@ pub(crate) fn sample_float_msa(
 
     let nodes = graph.h.len();
     let reads = params.num_reads;
-    let cpu = CpuGraph::from_base(graph);
+    let cpu = CpuGraph::from(graph);
     let colors = Coloring::new(&cpu);
     let seeds: &[Vec<i8>] = start.map_or(&[], |s| s.spins);
 
@@ -503,9 +519,9 @@ fn flip_mask(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel_common::{effective_field, CpuGraph};
     use crate::research::{sample_research, ResearchKernel};
     use crate::sa_sampler::SeededStart;
-    use crate::sampler_core::{effective_field, CpuGraph};
     use quip_solver_core::{CancelToken, IsingGraph, SampleParams};
     use rand::rngs::SmallRng;
     use rand::{Rng, SeedableRng};
@@ -585,7 +601,7 @@ mod tests {
         ];
         for (gi, graph) in graphs.iter().enumerate() {
             let n = graph.h.len();
-            let cpu = CpuGraph::from_base(graph);
+            let cpu = CpuGraph::from(graph);
             let words = all_states_packed(n);
             for var in 0..n {
                 let (nbrs, coups) = cpu.neighbors(var);
@@ -633,7 +649,7 @@ mod tests {
     fn masks_match_a_scalar_oracle_given_the_same_stream() {
         let n = 40;
         let graph = weighted_graph(n, 0.3, 7);
-        let cpu = CpuGraph::from_base(&graph);
+        let cpu = CpuGraph::from(&graph);
         let mut rng = SmallRng::seed_from_u64(11);
         let words: Vec<u64> = (0..n).map(|_| rng.gen()).collect();
         for _ in 0..200 {
@@ -677,7 +693,7 @@ mod tests {
             beta_range: Some((0.05, 3.0)),
             ..params(128, 3, 0x5A17)
         };
-        let cpu = CpuGraph::from_base(&graph);
+        let cpu = CpuGraph::from(&graph);
         let colors = Coloring::new(&cpu);
         let betas = build_beta_schedule(&graph, &params);
         let sweeps_per_beta = effective_sweeps_per_beta(params.num_sweeps, params.sweeps_per_beta);
@@ -903,13 +919,15 @@ mod tests {
         let err = sample_float_msa(&graph, &params(4, 16, 1), None, Some((&token, Some(7))))
             .expect_err("cancelled");
         assert_eq!(err, FloatMsaError::Cancelled);
-        assert!(sample_float_msa(&graph, &params(4, 16, 1), None, Some((&token, Some(8)))).is_ok());
+        let out = sample_float_msa(&graph, &params(4, 16, 1), None, Some((&token, Some(8))))
+            .expect("newer generation should run");
+        assert_eq!(out.energies.len(), 4);
     }
 
     #[test]
     fn cancellation_after_allocation_stops_at_a_later_sweep_checkpoint() {
         let graph = weighted_graph(8, 0.5, 1);
-        let cpu = CpuGraph::from_base(&graph);
+        let cpu = CpuGraph::from(&graph);
         let colors = Coloring::new(&cpu);
         let params = SampleParams {
             sweeps_per_beta: 1,
@@ -950,6 +968,7 @@ mod tests {
             seed: 19,
             beta_range: Some((0.1, 10.0)),
             schedule: quip_solver_core::BetaSchedule::Geometric,
+            ..Default::default()
         };
         let start = SeededStart {
             spins: &seeds,
@@ -990,7 +1009,7 @@ mod tests {
 
     #[test]
     fn edge_heavy_workspace_is_refused_from_counts() {
-        assert!(check_workspace(2_000_000, 0, 3136).is_ok());
+        check_workspace(2_000_000, 0, 3136).expect("within workspace cap");
         assert!(matches!(
             check_workspace(2_000_000, 67_108_864, 3136),
             Err(FloatMsaError::MemoryLimit { needed, cap })

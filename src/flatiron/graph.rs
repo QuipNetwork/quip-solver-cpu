@@ -21,15 +21,15 @@ pub(crate) struct NetGraph {
     pub(crate) h: Vec<f64>,
 }
 
-impl NetGraph {
+impl From<&IsingGraph> for NetGraph {
     /// Build the network from a received problem.
     ///
-    /// The defensive posture matches `ChainProblem::from_graph`: self-loops
+    /// The defensive posture matches `ChainProblem::from`: self-loops
     /// and out-of-range edges are skipped, a `j` shorter than the edge list
     /// reads 0, zero and non-finite couplings are dropped from the evolution.
     /// The one divergence is deliberate and documented above: parallel edges
     /// merge into one bond instead of two gates, which is exact here.
-    pub(crate) fn from_graph(g: &IsingGraph) -> Self {
+    fn from(g: &IsingGraph) -> Self {
         let n = g.h.len();
         let h: Vec<f64> =
             g.h.iter()
@@ -69,7 +69,9 @@ impl NetGraph {
         }
         Self { bonds, adj, h }
     }
+}
 
+impl NetGraph {
     /// Number of nodes.
     pub(crate) fn num_nodes(&self) -> usize {
         self.h.len()
@@ -91,7 +93,7 @@ mod tests {
     #[test]
     fn a_clean_graph_maps_one_bond_per_edge() {
         let g = IsingGraph::new(vec![0.5, -0.25, 0.0], vec![1.0, -2.0], vec![(0, 1), (2, 1)]);
-        let net = NetGraph::from_graph(&g);
+        let net = NetGraph::from(&g);
         assert_eq!(net.bonds, vec![(0, 1, 1.0), (1, 2, -2.0)]);
         assert_eq!(net.adj[0], vec![(0, 1)]);
         assert_eq!(net.adj[1], vec![(0, 0), (1, 2)]);
@@ -110,7 +112,7 @@ mod tests {
             vec![1.0, 2.0, 0.0, f64::INFINITY, -1.0],
             vec![(0, 0), (1, 9), (2, 3), (0, 2), (1, 3), (0, 3)],
         );
-        let net = NetGraph::from_graph(&g);
+        let net = NetGraph::from(&g);
         assert_eq!(net.bonds, vec![(1, 3, -1.0)]);
         assert!(net.h.iter().all(|x| x.is_finite()), "{:?}", net.h);
         assert_eq!(net.h[1], 0.0);
@@ -123,21 +125,21 @@ mod tests {
             vec![-1.0, -1.0, 0.5],
             vec![(0, 1), (0, 1), (1, 0)],
         );
-        let net = NetGraph::from_graph(&g);
+        let net = NetGraph::from(&g);
         assert_eq!(net.bonds, vec![(0, 1, -1.5)]);
     }
 
     #[test]
     fn parallel_edges_that_cancel_leave_no_bond() {
         let g = IsingGraph::new(vec![0.0, 0.0], vec![1.0, -1.0], vec![(0, 1), (1, 0)]);
-        let net = NetGraph::from_graph(&g);
+        let net = NetGraph::from(&g);
         assert!(net.bonds.is_empty());
         assert!(net.adj.iter().all(Vec::is_empty));
     }
 
     #[test]
     fn an_empty_graph_produces_an_empty_network() {
-        let net = NetGraph::from_graph(&IsingGraph::new(vec![], vec![], vec![]));
+        let net = NetGraph::from(&IsingGraph::new(vec![], vec![], vec![]));
         assert!(net.bonds.is_empty());
         assert!(net.adj.is_empty());
         assert_eq!(net.max_degree(), 0);
@@ -151,7 +153,7 @@ mod tests {
             vec![1.0, 1.0, 1.0, 1.0],
             vec![(3, 2), (0, 3), (1, 0), (2, 0)],
         );
-        let net = NetGraph::from_graph(&g);
+        let net = NetGraph::from(&g);
         // Sorted bonds: (0,1), (0,2), (0,3), (2,3).
         assert_eq!(net.bonds.len(), 4);
         let ids: Vec<u32> = net.adj[0].iter().map(|&(e, _)| e).collect();

@@ -369,9 +369,15 @@ impl<'g> Chain<'g> {
     /// unchanged.
     pub fn reset(&mut self, spins: &[i8]) -> Result<(), SpinError> {
         check_spins(self.graph, spins)?;
+        self.copy_spins(spins);
+        Ok(())
+    }
+
+    /// Replace the chain's spins from a validated state of the same graph.
+    pub(crate) fn copy_spins(&mut self, spins: &[i8]) {
+        debug_assert_eq!(spins.len(), self.graph.n);
         self.spins.copy_from_slice(spins);
         self.work.set_fields(self.graph, spins);
-        Ok(())
     }
 
     /// The current state.

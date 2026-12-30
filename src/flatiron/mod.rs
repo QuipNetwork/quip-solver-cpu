@@ -29,8 +29,9 @@
 //! Trotter steps and polish sweeps, `beta_range`/`sweeps_per_beta` shape the
 //! same ladder, `seed` derives per-read streams exactly as SA does.
 
+use crate::kernel_common::CpuGraph;
 use crate::mps::schedule;
-use crate::sampler_core::{polish_from, CpuGraph};
+use crate::sampler_core::polish_from;
 use graph::NetGraph;
 use quip_protocol::scoring::energy_milli;
 use quip_solver_core::{IsingGraph, SampleParams, SamplerResult};
@@ -158,22 +159,20 @@ fn anneal(
             let (u, v) = (u as usize, v as usize);
             let t = (eta * j).tanh();
             let mut lam = std::mem::take(&mut lambdas[e]);
-            let env = |node: usize| -> Vec<Vec<f64>> {
+            let env = |node: usize| -> Vec<&[f64]> {
                 net.adj[node]
                     .iter()
                     .map(|&(be, _)| {
                         if be as usize == e {
-                            Vec::new()
+                            &[][..]
                         } else {
-                            lambdas[be as usize].clone()
+                            lambdas[be as usize].as_slice()
                         }
                     })
                     .collect()
             };
             let env_u = env(u);
             let env_v = env(v);
-            let env_u_refs: Vec<&[f64]> = env_u.iter().map(Vec::as_slice).collect();
-            let env_v_refs: Vec<&[f64]> = env_v.iter().map(Vec::as_slice).collect();
             let bu = net.adj[u]
                 .iter()
                 .position(|&(be, _)| be as usize == e)
@@ -183,7 +182,7 @@ fn anneal(
                 .position(|&(be, _)| be as usize == e)
                 .unwrap_or(0);
             let (tu, tv) = two_mut(&mut tensors, u, v);
-            apply_zz(tu, tv, bu, bv, t, &mut lam, &env_u_refs, &env_v_refs, chi);
+            apply_zz(tu, tv, bu, bv, t, &mut lam, &env_u, &env_v, chi);
             lambdas[e] = lam;
         }
         for t in &mut tensors {
@@ -230,21 +229,17 @@ pub fn sample_ising_flatiron(
     }
 
     let (steps, polish_sweeps) = schedule::split_sweeps(params.num_sweeps);
-    let net = NetGraph::from_graph(graph);
+    let net = NetGraph::from(graph);
     let chi = select_chi(&net, steps, cfg);
     let (tensors, lambdas) = anneal(&net, graph, params, steps, chi, cfg);
     let mut sampling = SamplingNet::build(&net, &tensors, &lambdas);
     sampling.run_bp(&net);
-    let cpu = CpuGraph::from_base(graph);
+    let cpu = CpuGraph::from(graph);
 
     (0..num_reads)
         .map(|read_idx| {
             // Identical per-read seed derivation to the SA and MPS kernels.
-            let seed = params
-                .seed
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                .wrapping_add(read_idx as u64)
-                .wrapping_add(1);
+            let seed = crate::kernel_common::read_seed(params.seed, read_idx);
             let mut rng = SmallRng::seed_from_u64(seed);
             let mut spins = sampling.clone().sample_one(&net, &mut rng);
             polish_from(&mut spins, &cpu, polish_sweeps);
@@ -328,7 +323,7 @@ mod tests {
             vec![1.0; 8],
             (0..8).map(|i| (i, (i + 1) % 8)).collect(),
         );
-        let net = NetGraph::from_graph(&g);
+        let net = NetGraph::from(&g);
         let got = select_chi(&net, 64, &cfg(8));
         assert!(
             got >= 2,
@@ -349,18 +344,18 @@ mod tests {
         edges.extend((1..20).map(|i| (i, i + 1)));
         let m = edges.len();
         let g = IsingGraph::new(vec![0.0; 21], vec![1.0; m], edges);
-        let net = NetGraph::from_graph(&g);
+        let net = NetGraph::from(&g);
         assert_eq!(net.max_degree(), 20);
         assert_eq!(select_chi(&net, 64, &cfg(8)), 1);
     }
 
     #[test]
     fn an_edgeless_graph_is_capped_only_by_chi_max() {
-        let net = NetGraph::from_graph(&IsingGraph::new(vec![0.0; 64], vec![], vec![]));
+        let net = NetGraph::from(&IsingGraph::new(vec![0.0; 64], vec![], vec![]));
         assert_eq!(select_chi(&net, 64, &cfg(8)), 8);
         assert_eq!(
             select_chi(
-                &NetGraph::from_graph(&IsingGraph::new(vec![], vec![], vec![])),
+                &NetGraph::from(&IsingGraph::new(vec![], vec![], vec![])),
                 64,
                 &cfg(4)
             ),
@@ -371,7 +366,7 @@ mod tests {
     #[test]
     fn selection_is_monotone_in_the_flop_budget_and_never_zero() {
         let g = ferro_chain(64);
-        let net = NetGraph::from_graph(&g);
+        let net = NetGraph::from(&g);
         let mut small = cfg(8);
         small.flop_budget = 1.0e3;
         let mut large = cfg(8);

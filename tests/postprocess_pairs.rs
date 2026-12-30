@@ -359,7 +359,7 @@ fn small() -> Ising {
 fn invalid_pair_metadata_fails_before_processing() {
     let ising = small();
     let tiles = [[0, 1, 2, 3]];
-    assert!(PairWorm::new(&ising, &tiles, &[(4, 5)]).is_ok());
+    let _ = PairWorm::new(&ising, &tiles, &[(4, 5)]).expect("valid pair metadata is accepted");
     assert_eq!(
         PairWorm::new(&ising, &tiles, &[(4, 5), (0, 5)]).err(),
         Some(PairError::NotCoupler { index: 1 }),

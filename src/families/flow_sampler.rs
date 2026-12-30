@@ -64,6 +64,22 @@ const FAMILIES: &[FamilyClaim] = &[
 ];
 
 /// The exact flow baselines.
+///
+/// # Examples
+///
+/// ```
+/// use quip_solver_cpu::{FlowSampler, IsingGraph, SampleParams};
+/// use quip_solver_core::{SampleError, Sampler};
+///
+/// # fn main() -> Result<(), SampleError> {
+/// let sampler = FlowSampler::new();
+/// let graph = IsingGraph::new(vec![0.0, 0.0], vec![-1.0], vec![(0, 1)]);
+/// let params = SampleParams { num_reads: 2, num_sweeps: 16, seed: 1, ..Default::default() };
+/// let results = sampler.sample(&graph, &params)?;
+/// assert_eq!(results.len(), 2);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Default)]
 pub struct FlowSampler {
     /// 0 means use host parallelism.
@@ -78,20 +94,10 @@ impl FlowSampler {
     }
 }
 
-/// Why a job has no result.
-enum Failure {
-    /// The job is declined with this detail.
-    Declined(String),
-    /// The cancel token fired.
-    Cancelled,
-}
-
-impl Failure {
-    fn declined(detail: impl Into<String>) -> Self {
-        let detail = detail.into();
-        tracing::warn!(detail, "flow declines the job");
-        Self::Declined(detail)
-    }
+fn declined(detail: impl Into<String>) -> StreamKernelError {
+    let detail = detail.into();
+    tracing::warn!(detail, "flow declines the job");
+    StreamKernelError::declined(detail)
 }
 
 /// The baseline state of one flow job, or why it has none. Any other job is
@@ -101,22 +107,24 @@ fn job_reads(
     params: &SampleParams,
     family: Option<&FamilyContext>,
     cancel: Option<(&CancelToken, Option<u64>)>,
-) -> Result<Vec<SamplerResult>, Failure> {
+) -> Result<Vec<SamplerResult>, StreamKernelError> {
     let Some(family) = family.filter(|f| Mode::of(f.contract()).is_some()) else {
-        return sample_generic_sa(graph, params, cancel).map_err(|_| Failure::Cancelled);
+        return sample_generic_sa(graph, params, cancel).map_err(|_| StreamKernelError::Cancelled);
     };
     let instance = family.instance();
     if instance.node_ids().len() != graph.h.len() {
-        return Err(Failure::declined("the instance does not fit the job graph"));
+        return Err(declined("the instance does not fit the job graph"));
     }
     // The metadata is checked before any graph is built.
-    let (mode, task) =
-        LinkTask::from_family(family).map_err(|e| Failure::declined(e.to_string()))?;
+    let (mode, task) = LinkTask::from_family(family).map_err(|e| declined(e.to_string()))?;
     let started = Instant::now();
     let mut cancelled = || cancel.is_some_and(|(token, mark)| token.is_cancelled(mark));
     let outcome = orient(&task, &mut cancelled).map_err(|e| match e {
-        FlowError::Cancelled => Failure::Cancelled,
-        other => Failure::declined(other.to_string()),
+        FlowError::Cancelled => StreamKernelError::Cancelled,
+        other @ (FlowError::Overflow
+        | FlowError::NodeOutOfRange
+        | FlowError::Unbalanced
+        | FlowError::Certificate(_)) => declined(other.to_string()),
     })?;
     let elapsed_seconds = started.elapsed().as_secs_f64();
     let orientation = match outcome {
@@ -130,12 +138,12 @@ fn job_reads(
                 %why,
                 "flow baseline"
             );
-            return Err(Failure::declined(format!("infeasible labels: {why}")));
+            return Err(declined(format!("infeasible labels: {why}")));
         }
     };
     let spins = task
         .node_spins(&orientation.link_spins)
-        .ok_or_else(|| Failure::declined("the orientation does not fit the instance"))?;
+        .ok_or_else(|| declined("the orientation does not fit the instance"))?;
     let contract = family.contract();
     let hook = contract.construction.and_then(|c| c.feasible);
     let feasible = Params::parse(contract.schema, family.params())
@@ -143,7 +151,7 @@ fn job_reads(
         .zip(hook)
         .is_some_and(|(params, hook)| hook(&params, instance, &spins));
     if !feasible {
-        return Err(Failure::declined(
+        return Err(declined(
             "the orientation fails the canonical feasibility check",
         ));
     }
@@ -164,16 +172,6 @@ fn job_reads(
     }])
 }
 
-fn into_result(
-    reads: Result<Vec<SamplerResult>, Failure>,
-) -> Result<Vec<SamplerResult>, SampleError> {
-    reads.map_err(|failure| match failure {
-        Failure::Declined(detail) => SampleError::Declined(detail),
-        // Without a token the solve never reports a cancel.
-        Failure::Cancelled => SampleError::Declined("cancelled".to_owned()),
-    })
-}
-
 impl Sampler for FlowSampler {
     /// A plain model has no flow structure, so it is annealed.
     fn sample(
@@ -182,7 +180,7 @@ impl Sampler for FlowSampler {
         params: &SampleParams,
     ) -> Result<Vec<SamplerResult>, SampleError> {
         check_sample_size(graph.h.len(), graph.edges.len())?;
-        into_result(job_reads(graph, params, None, None))
+        job_reads(graph, params, None, None).map_err(StreamKernelError::into_sample_error)
     }
 
     fn accepts_family_metadata() -> bool {
@@ -197,7 +195,7 @@ impl Sampler for FlowSampler {
         family: &FamilyContext,
     ) -> Result<Vec<SamplerResult>, SampleError> {
         check_sample_size(graph.h.len(), graph.edges.len())?;
-        into_result(job_reads(graph, params, Some(family), None))
+        job_reads(graph, params, Some(family), None).map_err(StreamKernelError::into_sample_error)
     }
 
     fn declaration() -> Declaration {
@@ -213,14 +211,11 @@ impl Sampler for FlowSampler {
     }
 
     fn declared_stream_width() -> u32 {
-        u32::try_from(crate::host_parallelism()).unwrap_or(u32::MAX)
+        crate::default_declared_stream_width()
     }
 
     fn apply_config(&self, backend_toml: &str) {
-        if let Err(e) = crate::apply_num_cpus(&self.num_cpus, backend_toml) {
-            tracing::error!(error = %e, "cpu num_cpus rejected");
-            crate::reject_num_cpus(e);
-        }
+        crate::apply_num_cpus_or_reject(&self.num_cpus, backend_toml);
     }
 
     /// Every job comes through here, because the sampler accepts family
@@ -239,18 +234,11 @@ impl Sampler for FlowSampler {
                 check_sample_size(graph.h.len(), graph.edges.len())
                     .map_err(StreamKernelError::Reject)?;
                 let guard = Some((token, job.job.watermark));
-                job_reads(graph, params, job.family.as_ref(), guard).map_err(
-                    |failure| match failure {
-                        Failure::Declined(detail) => {
-                            StreamKernelError::Reject(SampleError::Declined(detail))
-                        }
-                        Failure::Cancelled => StreamKernelError::Cancelled,
-                    },
-                )
+                job_reads(graph, params, job.family.as_ref(), guard)
             },
             jobs,
             out,
-            cancel,
+            &cancel,
         );
     }
 }

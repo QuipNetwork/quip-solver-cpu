@@ -8,7 +8,7 @@ use clap::Parser;
 use quip_solver_cpu::bench::{run_bench, BenchArgs, SourceKind};
 
 #[derive(Parser)]
-#[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 1"))]
+#[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 3"))]
 struct Cli {
     /// Synthetic node count (mutually exclusive with --source).
     #[arg(long)]
@@ -49,16 +49,18 @@ struct Cli {
     out_dir: PathBuf,
 }
 
-fn source_kind(cli: &Cli) -> Result<SourceKind, String> {
-    match (cli.nodes, &cli.source) {
+fn source_kind(
+    nodes: Option<usize>,
+    edges: usize,
+    source: Option<PathBuf>,
+    topology: Option<PathBuf>,
+) -> Result<SourceKind, String> {
+    match (nodes, source) {
         (Some(n), None) => Ok(SourceKind::Synthetic {
             n_nodes: n,
-            n_edges: cli.edges,
+            n_edges: edges,
         }),
-        (None, Some(p)) => Ok(SourceKind::Corpus {
-            path: p.clone(),
-            topology: cli.topology.clone(),
-        }),
+        (None, Some(path)) => Ok(SourceKind::Corpus { path, topology }),
         (None, None) => Err("provide --nodes (synthetic) or --source (corpus)".into()),
         (Some(_), Some(_)) => Err("--nodes and --source are mutually exclusive".into()),
     }
@@ -66,7 +68,7 @@ fn source_kind(cli: &Cli) -> Result<SourceKind, String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let source = match source_kind(&cli) {
+    let source = match source_kind(cli.nodes, cli.edges, cli.source, cli.topology) {
         Ok(s) => s,
         Err(e) => {
             let _ = writeln!(std::io::stderr(), "quip-cpu-bench: {e}");

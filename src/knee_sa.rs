@@ -1,7 +1,8 @@
 //! Sequential single-flip grain annealing with the glasssa knee schedule.
 
+use crate::kernel_common::{CpuGraph, SampleCancelled};
 use crate::sa_sampler::{coefficient_milli, read_rng, score};
-use crate::sampler_core::{anneal_one_read, CpuGraph, SampleCancelled};
+use crate::sampler_core::anneal_one_read;
 use crate::{CancelToken, IsingGraph, SampleParams, SamplerResult};
 use quip_solver_core::config::config_override;
 
@@ -82,6 +83,12 @@ pub(crate) const CONFIG_KEYS: &[&str] = &[
 
 impl SaScheduleConfig {
     /// Refuse invalid schedule names, non-finite values, and invalid ranges.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string if any of `knee_b0`, `knee_bk`,
+    /// `knee_b1`, or `knee_unit_milli` is non-finite or non-positive, or if
+    /// `knee_at` is non-finite or outside `(0.0, 1.0)`.
     pub fn validate(&self) -> Result<(), String> {
         for (name, value) in [
             ("knee_b0", self.knee_b0),
@@ -131,21 +138,11 @@ impl SaScheduleConfig {
         b / self.knee_unit_milli
     }
 
-    fn wire_betas(&self, sweeps: usize) -> Vec<f64> {
+    pub(crate) fn wire_betas(&self, sweeps: usize) -> Vec<f64> {
         (0..sweeps)
             .map(|k| self.beta_at(k as f64 / sweeps.saturating_sub(1).max(1) as f64) * 1000.0)
             .collect()
     }
-}
-
-#[expect(
-    clippy::exit,
-    clippy::print_stderr,
-    reason = "invalid schedule settings must refuse the handshake with exit 64"
-)]
-pub(crate) fn reject_config(error: &str) -> ! {
-    eprintln!("configuration error: {error}");
-    std::process::exit(64);
 }
 
 struct Model {
@@ -173,6 +170,74 @@ fn exact_milli(c: f64) -> Option<i32> {
     i32::try_from(milli).ok()
 }
 
+/// Twice the gcd of every milli coefficient, at least 1.
+fn grain_of(h: &[i32], weights: &[i32]) -> i64 {
+    let mut grain = 0;
+    for &c in h.iter().chain(weights) {
+        grain = gcd(grain, 2 * i64::from(c));
+    }
+    grain.max(1)
+}
+
+/// CSR row offsets for the kept edges, or `None` when a count overflows.
+fn check_row_offsets(graph: &IsingGraph, n: usize) -> Option<Vec<u32>> {
+    let mut start = vec![0u32; n + 1];
+    for &(u, v) in graph.edges.iter() {
+        if u < n && v < n && u != v {
+            start[u + 1] = start[u + 1].checked_add(1)?;
+            start[v + 1] = start[v + 1].checked_add(1)?;
+        }
+    }
+    for i in 0..n {
+        start[i + 1] = start[i + 1].checked_add(start[i])?;
+    }
+    Some(start)
+}
+
+/// Neighbor ids and scaled couplings per CSR slot, or `None` when a scaled
+/// coupling leaves `i32`.
+fn fill_rows(
+    graph: &IsingGraph,
+    n: usize,
+    start: &[u32],
+    weights: &[i32],
+    half: i64,
+) -> Option<(Vec<u32>, Vec<i32>)> {
+    let mut fill = start.to_vec();
+    let mut nbr = vec![0; start[n] as usize];
+    let mut j = vec![0; start[n] as usize];
+    for (k, &(u, v)) in graph.edges.iter().enumerate() {
+        if u >= n || v >= n || u == v {
+            continue;
+        }
+        let w = i32::try_from(i64::from(weights.get(k).copied().unwrap_or(0)) / half).ok()?;
+        for (src, dst) in [(u, v), (v, u)] {
+            let slot = fill[src] as usize;
+            nbr[slot] = dst as u32;
+            j[slot] = w;
+            fill[src] += 1;
+        }
+    }
+    Some((nbr, j))
+}
+
+/// Scale each bias by `half` and check its local-field bound, or `None` when
+/// a node can exceed `i32::MAX / 2`.
+fn check_field_bounds(h: &mut [i32], j: &[i32], start: &[u32], half: i64) -> Option<()> {
+    for i in 0..h.len() {
+        h[i] = i32::try_from(i64::from(h[i]) / half).ok()?;
+        let mut bound = i64::from(h[i]).abs();
+        for &w in &j[start[i] as usize..start[i + 1] as usize] {
+            bound = bound.checked_add(i64::from(w).abs())?;
+        }
+        // Bounds both the local field and each signed 2*J update.
+        if bound > i64::from(i32::MAX / 2) {
+            return None;
+        }
+    }
+    Some(())
+}
+
 impl Model {
     fn from_graph(graph: &IsingGraph) -> Option<Self> {
         let n = graph.h.len();
@@ -187,49 +252,12 @@ impl Model {
             .iter()
             .map(|&c| exact_milli(c))
             .collect::<Option<_>>()?;
-        let mut grain = 0;
-        for &c in h.iter().chain(&weights) {
-            grain = gcd(grain, 2 * i64::from(c));
-        }
-        grain = grain.max(1);
+        let grain = grain_of(&h, &weights);
         // An all-zero graph has grain 1 and no nonzero coefficient to divide.
         let half = (grain / 2).max(1);
-        let mut start = vec![0u32; n + 1];
-        for &(u, v) in graph.edges.iter() {
-            if u < n && v < n && u != v {
-                start[u + 1] = start[u + 1].checked_add(1)?;
-                start[v + 1] = start[v + 1].checked_add(1)?;
-            }
-        }
-        for i in 0..n {
-            start[i + 1] = start[i + 1].checked_add(start[i])?;
-        }
-        let mut fill = start.clone();
-        let mut nbr = vec![0; start[n] as usize];
-        let mut j = vec![0; start[n] as usize];
-        for (k, &(u, v)) in graph.edges.iter().enumerate() {
-            if u >= n || v >= n || u == v {
-                continue;
-            }
-            let w = i32::try_from(i64::from(weights.get(k).copied().unwrap_or(0)) / half).ok()?;
-            for (src, dst) in [(u, v), (v, u)] {
-                let slot = fill[src] as usize;
-                nbr[slot] = dst as u32;
-                j[slot] = w;
-                fill[src] += 1;
-            }
-        }
-        for i in 0..n {
-            h[i] = i32::try_from(i64::from(h[i]) / half).ok()?;
-            let mut bound = i64::from(h[i]).abs();
-            for &w in &j[start[i] as usize..start[i + 1] as usize] {
-                bound = bound.checked_add(i64::from(w).abs())?;
-            }
-            // Bounds both the local field and each signed 2*J update.
-            if bound > i64::from(i32::MAX / 2) {
-                return None;
-            }
-        }
+        let start = check_row_offsets(graph, n)?;
+        let (nbr, j) = fill_rows(graph, n, &start, &weights, half)?;
+        check_field_bounds(&mut h, &j, &start, half)?;
         Some(Self {
             n,
             start,
@@ -383,6 +411,11 @@ fn checkpoint(cancel: Option<(&CancelToken, Option<u64>)>) -> Result<(), SampleC
     Ok(())
 }
 
+enum Prepared {
+    Integer(Model),
+    Float(CpuGraph, Vec<f64>),
+}
+
 pub(crate) fn sample(
     graph: &IsingGraph,
     params: &SampleParams,
@@ -390,36 +423,34 @@ pub(crate) fn sample(
     cancel: Option<(&CancelToken, Option<u64>)>,
 ) -> Result<Vec<SamplerResult>, SampleCancelled> {
     checkpoint(cancel)?;
-    let model = Model::from_graph(graph);
-    let fallback = model.is_none().then(|| {
-        (
-            CpuGraph::from_base(graph),
-            config.wire_betas(params.num_sweeps),
-        )
-    });
+    let prepared = match Model::from_graph(graph) {
+        Some(model) => Prepared::Integer(model),
+        None => Prepared::Float(CpuGraph::from(graph), config.wire_betas(params.num_sweeps)),
+    };
     let run = |read: usize| {
         checkpoint(cancel)?;
-        let spins = if let Some(m) = &model {
-            let seed = params
-                .seed
-                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                .wrapping_add((read as u64).wrapping_mul(7919).wrapping_add(1));
-            let mut a = Anneal::new(m, seed);
-            for k in 0..params.num_sweeps {
-                checkpoint(cancel)?;
-                a.set_beta(
-                    config.beta_at(k as f64 / params.num_sweeps.saturating_sub(1).max(1) as f64),
-                );
-                a.sweep();
+        let spins = match &prepared {
+            Prepared::Integer(m) => {
+                let seed = params
+                    .seed
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    .wrapping_add((read as u64).wrapping_mul(7919).wrapping_add(1));
+                let mut a = Anneal::new(m, seed);
+                for k in 0..params.num_sweeps {
+                    checkpoint(cancel)?;
+                    a.set_beta(
+                        config
+                            .beta_at(k as f64 / params.num_sweeps.saturating_sub(1).max(1) as f64),
+                    );
+                    a.sweep();
+                }
+                a.descend(cancel)?;
+                a.s
             }
-            a.descend(cancel)?;
-            a.s
-        } else {
-            let (cpu, betas) = fallback
-                .as_ref()
-                .expect("fallback exists without an integer model");
-            let mut rng = read_rng(params.seed, read);
-            anneal_one_read(cpu, betas, 1, &mut rng, cancel)?
+            Prepared::Float(cpu, betas) => {
+                let mut rng = read_rng(params.seed, read);
+                anneal_one_read(cpu, betas, 1, &mut rng, cancel)?
+            }
         };
         Ok(score(&spins, graph))
     };
@@ -451,15 +482,21 @@ mod tests {
 
     #[test]
     fn beta_matches_research_at_boundaries_and_midpoints() {
+        // Research defaults: b0=0.5, bk=1.5, b1=6.0, knee_at=0.1, unit_milli=1000.0.
         let a = SaScheduleConfig::default();
-        for f in [0.0, a.knee_at, 1.0, 0.05, 0.55] {
-            let b = if f < a.knee_at {
-                a.knee_b0 * (a.knee_bk / a.knee_b0).powf(f / a.knee_at)
-            } else {
-                a.knee_bk
-                    * (a.knee_b1 / a.knee_bk).powf((f - a.knee_at) / (1.0 - a.knee_at).max(1e-12))
-            };
-            assert_eq!(a.beta_at(f), b / a.knee_unit_milli);
+        let expected = [
+            (0.0, 0.5e-3),
+            (0.05, (0.5_f64 * 1.5).sqrt() / 1000.0),
+            (0.1, 1.5e-3),
+            (0.55, 3.0e-3),
+            (1.0, 6.0e-3),
+        ];
+        for (f, want) in expected {
+            let got = a.beta_at(f);
+            assert!(
+                (got - want).abs() <= 1e-15,
+                "f={f}: got {got}, expected {want}"
+            );
         }
     }
 
@@ -569,7 +606,7 @@ mod tests {
             seed: 83,
             ..Default::default()
         };
-        let cpu = CpuGraph::from_base(&g);
+        let cpu = CpuGraph::from(&g);
         let mut rng = read_rng(p.seed, 0);
         let expected = anneal_one_read(&cpu, &[0.001, 0.003], 1, &mut rng, None).unwrap();
         assert_eq!(
@@ -667,19 +704,25 @@ mod tests {
             "knee_unit_milli=inf",
             "knee_b0='bad'",
         ] {
-            assert!(cli.resolve(bad).is_err(), "{bad}");
+            let err = cli.resolve(bad).expect_err(bad);
+            assert!(!err.is_empty(), "{bad}");
         }
         let invalid_cli = SaScheduleConfig {
             knee_b0: -1.0,
             ..cli
         };
-        assert!(invalid_cli.resolve("").is_err());
-        assert!(invalid_cli.resolve("knee_b0=0.5").is_ok());
+        let err = invalid_cli.resolve("").expect_err("invalid knee_b0");
+        assert!(err.contains("knee_b0"), "unexpected error: {err}");
+        let resolved = invalid_cli
+            .resolve("knee_b0=0.5")
+            .expect("override fixes invalid knee_b0");
+        assert!((resolved.knee_b0 - 0.5).abs() < 1e-15);
     }
 
     #[tokio::test]
     async fn configured_knee_stream_matches_direct_sampling() {
-        use crate::{Algorithm, CpuSampler, Sampler, StreamJob, StreamOutcome};
+        use crate::{Algorithm, CpuSampler, Sampler};
+        use quip_solver_core::{StreamJob, StreamOutcome};
         let sampler = CpuSampler::new(Algorithm::Sa).with_sa_config(SaScheduleConfig::default());
         sampler.apply_config("schedule='knee'\nnum_cpus=2\nknee_b0=0.1\nknee_bk=0.4\nknee_b1=2.5\nknee_unit_milli=62");
         assert_eq!(sampler.stream_width(), crate::host_parallelism().min(2));

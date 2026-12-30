@@ -16,7 +16,7 @@
 //! change nothing.
 
 use quip_solver_core::beta::default_ising_beta_range;
-use quip_solver_core::{IsingGraph, SampleParams};
+use quip_solver_core::{BetaLadder, IsingGraph, SampleParams};
 
 /// Trotter-step cap. Imaginary-time evolution reaches the ground state of a
 /// 30-spin transverse-field model in tens of steps, so spending thousands would
@@ -75,15 +75,32 @@ pub(crate) struct Schedule {
     pub(crate) gamma: Vec<f64>,
 }
 
-/// Build the per-step schedule for `steps` Trotter steps.
-pub(crate) fn build(graph: &IsingGraph, params: &SampleParams, steps: usize) -> Schedule {
+/// The beta ladder [`build`] runs for `params`, packaged for
+/// [`quip_solver_core::Sampler::beta_ladder`].
+pub(crate) fn beta_ladder(graph: &IsingGraph, params: &SampleParams) -> BetaLadder {
+    let (steps, _) = split_sweeps(params.num_sweeps);
+    ladder_for_steps(graph, params, steps)
+}
+
+fn ladder_for_steps(graph: &IsingGraph, params: &SampleParams, steps: usize) -> BetaLadder {
     let steps = steps.max(1);
     let per = params.sweeps_per_beta.max(1);
     let num_betas = (steps / per).max(1);
     let (hot, cold) = params
         .beta_range
         .unwrap_or_else(|| default_ising_beta_range(graph));
-    let ladder = params.schedule.build(hot, cold, num_betas);
+    BetaLadder {
+        kind: params.schedule,
+        betas: params.schedule.build(hot, cold, num_betas),
+    }
+}
+
+/// Build the per-step schedule for `steps` Trotter steps.
+pub(crate) fn build(graph: &IsingGraph, params: &SampleParams, steps: usize) -> Schedule {
+    let steps = steps.max(1);
+    let per = params.sweeps_per_beta.max(1);
+    let ladder = ladder_for_steps(graph, params, steps).betas;
+    let num_betas = ladder.len();
     let g0 = gamma_zero(graph);
     let denom = (steps - 1).max(1) as f64;
 

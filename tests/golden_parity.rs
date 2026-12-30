@@ -1,7 +1,7 @@
 //! Consensus: reported energies must match `energy_milli` and golden vectors.
 
 use quip_protocol::scoring::energy_milli;
-use quip_protocol::wire::{decode_spins, encode_spins};
+use quip_protocol::wire::{decode_spins_packed, encode_spins_packed};
 use quip_solver_cpu::{sample_ising, Algorithm, IsingGraph, SampleParams, SamplerResult};
 use serde_json::Value;
 use std::fs;
@@ -62,8 +62,8 @@ fn sampler_energy_matches_golden_vectors() {
         assert_eq!(scored.energy_milli, expected);
 
         // Wire round-trip must preserve spin values used for scoring.
-        let bytes = encode_spins(&spins);
-        let decoded = decode_spins(&bytes).unwrap();
+        let bytes = encode_spins_packed(&spins);
+        let decoded = decode_spins_packed(&bytes, spins.len()).unwrap();
         assert_eq!(
             energy_milli(&decoded, &h, &j, &edges),
             expected,
@@ -111,8 +111,8 @@ fn live_sample_energies_match_energy_milli() {
             );
             // Spins must be valid wire values.
             assert!(r.spins.iter().all(|&s| s == 1 || s == -1));
-            let bytes = encode_spins(&r.spins);
-            assert_eq!(decode_spins(&bytes).unwrap(), r.spins);
+            let bytes = encode_spins_packed(&r.spins);
+            assert_eq!(decode_spins_packed(&bytes, r.spins.len()).unwrap(), r.spins);
         }
     }
 }

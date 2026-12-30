@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 1"))]
+#[command(version = concat!(env!("CARGO_PKG_VERSION"), " protocol 3"))]
 struct Cli {
     #[command(flatten)]
     common: CommonArgs,
@@ -29,8 +29,12 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    run(CPU_ICE_SAT_IDENTITY, &cli.common, || {
-        Ok(IceSatSampler::new(cli.kissat.clone(), cli.kissat_timeout_s))
+    let Cli {
+        common,
+        kissat,
+        kissat_timeout_s,
+    } = Cli::parse();
+    run(CPU_ICE_SAT_IDENTITY, &common, || {
+        Ok(IceSatSampler::new(kissat, kissat_timeout_s))
     })
 }
