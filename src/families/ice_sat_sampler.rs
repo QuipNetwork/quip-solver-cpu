@@ -111,7 +111,7 @@ fn configured_kissat(config: &IceSatConfig) -> Result<Kissat, String> {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct IceSatSampler {
     /// 0 means use host parallelism.
     num_cpus: Arc<AtomicUsize>,

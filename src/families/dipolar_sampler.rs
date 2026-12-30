@@ -117,7 +117,7 @@ fn mode_of(config: &DipolarToml) -> Result<Mode, String> {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DipolarSampler {
     /// 0 means use host parallelism.
     num_cpus: Arc<AtomicUsize>,

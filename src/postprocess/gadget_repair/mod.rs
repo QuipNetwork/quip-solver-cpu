@@ -154,7 +154,14 @@ impl fmt::Display for GadgetError {
     }
 }
 
-impl std::error::Error for GadgetError {}
+impl std::error::Error for GadgetError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Moves(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 /// How much work the schedule does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -248,6 +255,23 @@ pub enum ClockSpec<'a> {
     Seconds(f64, Option<(&'a CancelToken, Option<u64>)>),
     /// Stop at the clock read after this many reads.
     Ticks(u64, Option<(&'a CancelToken, Option<u64>)>),
+}
+
+impl fmt::Debug for ClockSpec<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Seconds(secs, cancel) => f
+                .debug_tuple("Seconds")
+                .field(&secs)
+                .field(&cancel.map(|(_, watermark)| watermark))
+                .finish(),
+            Self::Ticks(ticks, cancel) => f
+                .debug_tuple("Ticks")
+                .field(&ticks)
+                .field(&cancel.map(|(_, watermark)| watermark))
+                .finish(),
+        }
+    }
 }
 
 /// A start state of the repair: a descended read, or the vote.
@@ -472,4 +496,28 @@ pub fn schedule_gadget(
         pool,
         report,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gadget_error_source_exposes_move_error() {
+        use std::error::Error as _;
+        let err = GadgetError::Moves(MoveError::Node { node: 0 });
+        assert!(err.source().is_some());
+        assert!(GadgetError::NoSection.source().is_none());
+    }
+
+    #[test]
+    fn clock_spec_formats_with_debug() {
+        let cancel = CancelToken::default();
+        let secs = format!("{:?}", ClockSpec::Seconds(1.5, Some((&cancel, Some(7)))));
+        let ticks = format!("{:?}", ClockSpec::Ticks(42, None));
+        assert!(secs.contains("Seconds"));
+        assert!(secs.contains("1.5"));
+        assert!(ticks.contains("Ticks"));
+        assert!(ticks.contains("42"));
+    }
 }

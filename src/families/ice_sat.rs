@@ -232,7 +232,14 @@ impl std::fmt::Display for RunError {
     }
 }
 
-impl std::error::Error for RunError {}
+impl std::error::Error for RunError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Spawn(e) => Some(e),
+            Self::TimedOut | Self::Cancelled | Self::Malformed(_) => None,
+        }
+    }
+}
 
 /// One finished solver run.
 #[derive(Clone, Debug)]
@@ -434,5 +441,15 @@ mod tests {
             let verdict = parse_output(&text, assignment.len()).expect("valid SAT output");
             prop_assert_eq!(verdict, Verdict::Sat(assignment));
         }
+    }
+
+    #[test]
+    fn run_error_source_preserves_inner_io_error() {
+        use std::error::Error as _;
+        let err = RunError::Spawn(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
+        assert!(err.source().is_some());
+        assert!(RunError::TimedOut.source().is_none());
+        assert!(RunError::Cancelled.source().is_none());
+        assert!(RunError::Malformed("bad".to_owned()).source().is_none());
     }
 }

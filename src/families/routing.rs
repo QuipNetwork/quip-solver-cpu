@@ -732,6 +732,22 @@ fn arc_record(cursor: &mut Cursor<'_>) -> Result<ArcRecord, RoutingError> {
     })
 }
 
+impl TryFrom<Parts> for Routing {
+    type Error = RoutingError;
+
+    fn try_from(parts: Parts) -> Result<Self, Self::Error> {
+        Self::new(parts)
+    }
+}
+
+impl TryFrom<&Instance> for Routing {
+    type Error = RoutingError;
+
+    fn try_from(instance: &Instance) -> Result<Self, Self::Error> {
+        Self::from_instance(instance)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -802,5 +818,19 @@ mod tests {
                 prop_assert_eq!(got_arcs[k].cost, [COSTS[usize::from(k0)], COSTS[usize::from(k1)]]);
             }
         }
+    }
+
+    #[test]
+    fn try_from_parts_delegates_to_new() {
+        let empty = Parts {
+            h: Vec::new(),
+            edges: Vec::new(),
+            supply: Vec::new(),
+            arcs: Vec::new(),
+            spin1: Vec::new(),
+            chain2: Vec::new(),
+            cost: Vec::new(),
+        };
+        assert!(Routing::try_from(empty).is_err());
     }
 }

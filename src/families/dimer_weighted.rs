@@ -412,6 +412,7 @@ fn threshold(rng: &mut SmallRng, beta: f64) -> i32 {
 
 /// A graph ready to sample: the exact milliweight model, the tile blocks,
 /// and the ice topology. Building it checks every restriction of the kernel.
+#[derive(Debug)]
 pub struct DimerGraph<'a> {
     graph: &'a IsingGraph,
     weighted: WeightedGraph,

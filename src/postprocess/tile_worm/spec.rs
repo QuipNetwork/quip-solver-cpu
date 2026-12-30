@@ -110,6 +110,20 @@ const DEFAULT_SPEC: TileSpec = TileSpec {
     nat48: false,
 };
 
+impl Default for TileSpec {
+    fn default() -> Self {
+        DEFAULT_SPEC
+    }
+}
+
+impl std::str::FromStr for TileSpec {
+    type Err = SpecError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
 /// Applies a checked value to one option. `None` when the value is out of
 /// range for the key.
 type Setter = fn(&mut TileSpec, f64) -> Option<()>;
@@ -228,5 +242,12 @@ mod tests {
             );
             prop_assert_eq!(parsed.len, len);
         }
+    }
+
+    #[test]
+    fn tile_spec_default_and_from_str_match_parse() {
+        assert_eq!(TileSpec::default(), DEFAULT_SPEC);
+        let parsed: TileSpec = "anneal:len=64,tiles=1".parse().expect("valid spec");
+        assert_eq!(parsed, TileSpec::parse("anneal:len=64,tiles=1").unwrap());
     }
 }

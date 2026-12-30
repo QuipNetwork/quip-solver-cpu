@@ -45,7 +45,7 @@ pub struct ModelSpec {
 }
 
 /// Model-source failure.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SourceError {
     /// File read failure.
     Io(String),
@@ -282,6 +282,14 @@ pub fn parse_topology_spec(text: &str) -> Result<Topology, SourceError> {
     })
 }
 
+impl std::str::FromStr for Topology {
+    type Err = SourceError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        parse_topology_spec(s)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,6 +485,9 @@ mod tests {
                 })
                 .to_string();
                 let topo = parse_topology_spec(&json).expect("valid topology spec");
+                let via_from_str: Topology = json.parse().expect("FromStr parses valid topology");
+                prop_assert_eq!(via_from_str.n_nodes, topo.n_nodes);
+                prop_assert_eq!(&via_from_str.edges, &topo.edges);
                 prop_assert_eq!(topo.n_nodes, n);
                 prop_assert_eq!(topo.n_edges, dense_edges.len());
                 prop_assert_eq!(topo.edges, dense_edges);
