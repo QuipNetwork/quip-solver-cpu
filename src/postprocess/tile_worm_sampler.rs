@@ -95,7 +95,7 @@ const TILES_SECTION: u16 = 1;
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct TileWormSampler {
     /// 0 means use host parallelism.
     num_cpus: Arc<AtomicUsize>,

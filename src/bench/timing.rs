@@ -61,6 +61,7 @@ impl TimingAggregator {
 struct SpanStart(Instant);
 
 /// Layer that times spans and folds them into a [`TimingAggregator`].
+#[derive(Clone, Debug)]
 pub struct TimingLayer {
     agg: std::sync::Arc<TimingAggregator>,
 }

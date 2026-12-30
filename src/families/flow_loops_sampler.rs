@@ -110,7 +110,7 @@ fn configured_budget(value: Option<f64>) -> Result<Option<Duration>, String> {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct FlowLoopsSampler {
     /// 0 means use host parallelism.
     num_cpus: Arc<AtomicUsize>,

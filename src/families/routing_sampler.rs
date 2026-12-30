@@ -73,7 +73,7 @@ const ROUTING: &[FamilyClaim] = &[FamilyClaim {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct RoutingSampler {
     /// 0 means use host parallelism.
     num_cpus: Arc<AtomicUsize>,

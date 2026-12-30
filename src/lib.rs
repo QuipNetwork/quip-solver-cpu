@@ -348,6 +348,7 @@ impl Sampler for CpuSampler {
 /// # Ok(())
 /// # }
 /// ```
+#[derive(Clone, Debug)]
 pub struct GibbsCpuSampler(
     /// The wrapped sampler, constructed with [`Algorithm::Gibbs`].
     pub CpuSampler,

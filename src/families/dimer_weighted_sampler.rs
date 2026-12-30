@@ -85,7 +85,7 @@ const TWISTED_DIMER: &[FamilyClaim] = &[FamilyClaim {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct DimerSampler {
     /// 0 means use host parallelism.
     num_cpus: Arc<AtomicUsize>,

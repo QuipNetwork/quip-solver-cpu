@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 
 const BOUNDARY: usize = usize::MAX;
 
+#[derive(Debug)]
 pub(super) struct IceTopology {
     tetrahedra: Vec<[usize; 4]>,
     membership: Vec<[usize; 2]>,

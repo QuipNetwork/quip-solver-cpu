@@ -78,7 +78,7 @@ pub struct BenchArgs {
 }
 
 /// Bench failure with a human-actionable message.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BenchError {
     /// I/O failure writing a report or folded-stack file.
     Io(String),

@@ -87,7 +87,7 @@ pub(crate) const PAIRS_SECTION: u16 = 3;
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct OtsukaSampler {
     /// 0 means use host parallelism.
     num_cpus: Arc<AtomicUsize>,
