@@ -64,8 +64,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo fmt --all -- --check
-          cargo test --release --features experimental
-          cargo clippy --release --all-targets --all-features -- -D warnings
+          cargo test --locked --release --features experimental
+          cargo clippy --locked --release --all-targets --all-features -- -D warnings
 
   test-py:
     name: test-py
@@ -96,8 +96,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo fmt -- --check
-          maturin develop --release
-          cargo clippy --release -- -D warnings
+          maturin develop --locked --release
+          cargo clippy --locked --release -- -D warnings
           pytest tests -q --durations=10
 
   build-linux-amd64:
@@ -127,7 +127,7 @@ jobs:
           persist-credentials: false
 
       - name: Build release binaries
-        run: cargo build --release --bins --features experimental
+        run: cargo build --locked --release --bins --features experimental
 
       - name: Package binaries
         run: |
@@ -207,7 +207,7 @@ jobs:
           persist-credentials: false
 
       - name: Cross-build release binaries
-        run: cargo build --release --bins --features experimental --target aarch64-unknown-linux-gnu
+        run: cargo build --locked --release --bins --features experimental --target aarch64-unknown-linux-gnu
 
       - name: Package binaries
         run: |
@@ -283,7 +283,7 @@ jobs:
           toolchain: "1.97.1"
 
       - name: Build release binaries
-        run: cargo build --release --bins --features experimental
+        run: cargo build --locked --release --bins --features experimental
 
       - name: Package binaries
         run: |
